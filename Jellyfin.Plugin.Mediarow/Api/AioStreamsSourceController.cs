@@ -43,8 +43,8 @@ public sealed class AioStreamsSourceController(
         var rawTicket = ticket.Split('.', 2)[0];
         var ticketPrefix = rawTicket.Length > 8 ? rawTicket[..8] : rawTicket;
         var playId = target.PlayId ?? "-";
-        var rangeLog = SanitizeHeaderValue(Request.Headers.Range.ToString());
-        if (string.IsNullOrEmpty(rangeLog)) rangeLog = "-";
+        var rawRange = Request.Headers.Range.ToString();
+        var rangeLog = !string.IsNullOrEmpty(rawRange) && OutboundHttpSecurity.IsHeaderValueSafe(rawRange) ? rawRange : "-";
         using var client = clientFactory.CreateClient(OutboundHttpSecurity.RelayClientName);
         client.Timeout = Timeout.InfiniteTimeSpan;
         try

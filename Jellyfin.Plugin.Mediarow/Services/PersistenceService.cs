@@ -1315,7 +1315,7 @@ public class PersistenceService
         }
 
         EnsureNoReparsePointOnPath(seriesPath);
-        var writeRoot = TemporaryItemActivity.GetLibraryRoot(Config, seriesPath, isSeries: true) ?? seriesPath;
+        var writeRoot = TemporaryItemActivity.GetLibraryRoot(Config, seriesPath, series: true) ?? seriesPath;
         var isAnime = MediarowService.IsAnime(series);
         var written = new List<(int Season, int Episode)>(newEpisodes.Count);
         var validatedSeasons = new HashSet<string>(

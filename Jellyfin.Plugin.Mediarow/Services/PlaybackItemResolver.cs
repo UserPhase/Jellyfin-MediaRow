@@ -75,7 +75,8 @@ public sealed class PlaybackItemResolver(
     private async Task<BaseItem?> CoalesceAsync(BaseItemDto item, Func<Task<BaseItem?>> work, CancellationToken cancellationToken)
     {
         var key = BuildTitleKey(item);
-        var created = new Lazy<Task<BaseItem?>>(() => RunAndEvictAsync(key, work), LazyThreadSafetyMode.ExecutionAndPublication);
+        Lazy<Task<BaseItem?>> created = null!;
+        created = new Lazy<Task<BaseItem?>>(() => RunAndEvictAsync(key, work), LazyThreadSafetyMode.ExecutionAndPublication);
         var entry = _inFlight.GetOrAdd(key, created);
         if (ReferenceEquals(entry, created))
         {

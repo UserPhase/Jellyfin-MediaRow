@@ -482,7 +482,7 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
             var libraryItem = _libraryManager.GetItemById(itemId);
             if (libraryItem != null)
             {
-                var user = _userManager.GetUserById(userId.Value);
+                var user = _userManager?.GetUserById(userId.Value);
                 if (user != null)
                 {
                     var userData = _userDataManager.GetUserData(user, libraryItem);
