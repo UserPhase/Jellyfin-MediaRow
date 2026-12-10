@@ -92,7 +92,7 @@ public sealed class Stage3ProbingAndNegotiationTests
             Assert.Equal(3, opened.MediaSource.DefaultSubtitleStreamIndex);
             Assert.StartsWith("http://127.0.0.1:8096/Mediarow/AIOStreams/Source/", opened.MediaSource.Path);
             Assert.False(opened.MediaSource.SupportsDirectPlay);
-            Assert.Single(memory.Keys.OfType<string>().Where(key => key.StartsWith("aio-relay:", StringComparison.Ordinal)));
+            Assert.Single(memory.Keys.OfType<string>(), key => key.StartsWith("aio-relay:", StringComparison.Ordinal));
 
             await opened.Close();
             slowUpdateGate.SetResult();

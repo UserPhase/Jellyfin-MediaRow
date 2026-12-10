@@ -1,3 +1,4 @@
+using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Mediarow.HomeScreen;
 using Jellyfin.Plugin.Mediarow.Models;
 using Jellyfin.Plugin.Mediarow.Services;
@@ -152,7 +153,7 @@ public sealed class UserPreferencesController : ControllerBase
         BaseItem? native = _libraryManager.GetItemById(itemId);
         if (native != null)
         {
-            return _guard.CanView(session, new BaseItemDto { Id = native.Id, Type = native.GetBaseItemKind() })
+            return _guard.CanView(session, new BaseItemDto { Id = native.Id, Type = KindOf(native) })
                 ? FromLibrary(native)
                 : null;
         }
@@ -170,9 +171,18 @@ public sealed class UserPreferencesController : ControllerBase
     {
         Id = item.Id,
         Name = item.Name,
-        Type = item.GetBaseItemKind(),
+        Type = KindOf(item),
         ProductionYear = item.ProductionYear,
         ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase)
+    };
+
+    private static BaseItemKind KindOf(BaseItem item) => item switch
+    {
+        MediaBrowser.Controller.Entities.Movies.Movie => BaseItemKind.Movie,
+        MediaBrowser.Controller.Entities.TV.Series => BaseItemKind.Series,
+        MediaBrowser.Controller.Entities.TV.Season => BaseItemKind.Season,
+        MediaBrowser.Controller.Entities.TV.Episode => BaseItemKind.Episode,
+        _ => item.GetBaseItemKind()
     };
 
     private ActionResult Deny(UserAccessFailure failure) => failure switch

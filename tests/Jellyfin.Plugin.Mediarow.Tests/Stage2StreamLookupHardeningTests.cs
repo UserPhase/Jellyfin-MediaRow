@@ -193,6 +193,7 @@ public sealed class Stage2StreamLookupHardeningTests
             // 1. GET GetPlaybackInfo must select candidates[0] and enable autoOpenLiveStream.
             var getArgs = new Dictionary<string, object?> { ["itemId"] = movie.Id };
             var getCtx = BuildContext("MediaInfo", "GetPlaybackInfo", getArgs);
+            ActionExecutedContext? getExecuted = null;
             await filter.OnActionExecutionAsync(getCtx, () =>
             {
                 var chosen = (string)getArgs["mediaSourceId"]!;
@@ -200,11 +201,12 @@ public sealed class Stage2StreamLookupHardeningTests
                 {
                     MediaSources = [new MediaSourceInfo { Id = chosen.ToUpperInvariant() }]
                 };
-                return Task.FromResult(new ActionExecutedContext(getCtx, [], new object()) { Result = new OkObjectResult(response) });
+                getExecuted = new ActionExecutedContext(getCtx, [], new object()) { Result = new OkObjectResult(response) };
+                return Task.FromResult(getExecuted);
             });
 
             Assert.Equal(true, getArgs["autoOpenLiveStream"]);
-            var getResult = Assert.IsType<OkObjectResult>(getCtx.Result);
+            var getResult = Assert.IsType<OkObjectResult>(getExecuted?.Result);
             var getPayload = Assert.IsType<PlaybackInfoResponse>(getResult.Value);
             // Case-insensitive match must preserve the uppercase source ID instead of stripping to NoCompatibleStream.
             Assert.Single(getPayload.MediaSources);

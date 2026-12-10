@@ -1,5 +1,7 @@
+using Jellyfin.Data;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Mediarow.Api;
 using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Filters;
@@ -14,6 +16,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Globalization;
 using MediaBrowser.Model.MediaInfo;
 using MediaBrowser.Model.Querying;
 using MediaBrowser.Model.Session;
@@ -35,6 +38,7 @@ public sealed class Stage5PlaybackHooksHardeningTests
     public async Task LanguagePreferenceFilter_MirrorsResolvedTrackIndicesOntoPlaybackInfoDto()
     {
         var user = new User("viewer", "test", "test") { Id = Guid.NewGuid() };
+        user.SetPermission(PermissionKind.EnableAllFolders, true);
         var movie = new VisibleMovie { Id = Guid.NewGuid(), Name = "Film" };
         var streams = new List<MediaStream>
         {
@@ -50,8 +54,12 @@ public sealed class Stage5PlaybackHooksHardeningTests
             MediaStreams = streams
         };
 
-        var library = AioStreamsPlaybackTests.Proxy<ILibraryManager>.Create((method, _) =>
-            method.Name == "GetItemById" ? movie : null);
+        var library = AioStreamsPlaybackTests.Proxy<ILibraryManager>.Create((method, _) => method.Name switch
+        {
+            "GetItemById" => movie,
+            "GetVirtualFolders" => new List<VirtualFolderInfo>(),
+            _ => null
+        });
         var users = AioStreamsPlaybackTests.Proxy<IUserManager>.Create((method, _) =>
             method.Name == "GetUserById" ? user : null);
         var media = AioStreamsPlaybackTests.Proxy<IMediaSourceManager>.Create((method, _) =>
@@ -67,13 +75,15 @@ public sealed class Stage5PlaybackHooksHardeningTests
                     UserId = user.Id.ToString("N"),
                     AudioLanguages = ["jpn"],
                     SubtitleLanguages = ["eng"],
-                    SubtitleMode = SubtitleSelectionMode.Always
+                    SubtitleMode = SubtitleMode.Always
                 }
             ]
         };
 
         using var memory = new MemoryCache(new MemoryCacheOptions());
-        var guard = new UserPermissionGuard(users, library, NullLogger<UserPermissionGuard>.Instance);
+        var cache = new DynamicItemCache(memory, NullLogger<DynamicItemCache>.Instance);
+        var localization = AioStreamsPlaybackTests.Proxy<ILocalizationManager>.Create((_, _) => new ParentalRatingScore(10, null));
+        var guard = new UserPermissionGuard(users, library, localization, cache, memory);
         var filter = new LanguagePreferenceFilter(library, users, media, null!, memory, NullLogger<LanguagePreferenceFilter>.Instance, guard)
         {
             Config = config,

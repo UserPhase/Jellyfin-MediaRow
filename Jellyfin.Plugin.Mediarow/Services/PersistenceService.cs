@@ -1171,8 +1171,8 @@ public class PersistenceService
             return "Unknown";
         }
 
-        // Remove ASCII control characters (0x00-0x1F) and invalid filesystem characters
-        var sanitized = InvalidCharsRegex.Replace(name, "");
+        // Remove ASCII control characters (0x00-0x1F), invalid filesystem characters, and any path-traversal dot pairs
+        var sanitized = InvalidCharsRegex.Replace(name, "").Replace("..", string.Empty, StringComparison.Ordinal);
 
         // Collapse whitespace runs to a single space
         sanitized = WhitespaceRegex.Replace(sanitized, " ");

@@ -67,6 +67,8 @@ public sealed class DirectPosterPlayRegressionTests
 
             if (method.Name == "UpdateItemAsync") return Task.CompletedTask;
             if (method.Name == "FindByPath") return null;
+            if (method.Name == "get_IsScanRunning") return false;
+            if (method.Name == "QueueLibraryScan") return null;
             if (method.Name == "ValidateMediaLibrary") return Task.CompletedTask;
             throw new NotSupportedException(method.Name);
         });

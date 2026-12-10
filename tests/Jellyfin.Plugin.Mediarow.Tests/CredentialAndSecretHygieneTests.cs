@@ -239,7 +239,7 @@ public sealed class CredentialAndSecretHygieneTests : IDisposable
         var localization = Proxy<ILocalizationManager>.Create((_, _) => new ParentalRatingScore(10, null));
         var guard = new UserPermissionGuard(users, library, localization, cache, memory);
         var persistence = new TestPersistence(library, cache, config);
-        var resolver = new PlaybackItemResolver(persistence, library, NullLogger<PlaybackItemResolver>.Instance);
+        var resolver = new PlaybackItemResolver(null!, persistence, library, cache, NullLogger<PlaybackItemResolver>.Instance);
         var controllerLogger = new CapturingLogger<MediarowController>();
 
         var controller = new MediarowController(

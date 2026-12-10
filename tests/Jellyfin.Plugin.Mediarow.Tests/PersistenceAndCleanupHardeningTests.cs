@@ -36,7 +36,7 @@ public sealed class PersistenceAndCleanupHardeningTests : IDisposable
     [InlineData("..", "Unknown")]
     [InlineData("  .hidden.  ", "hidden")]
     [InlineData("../escape/../../secret", "escapesecret")]
-    [InlineData("Title\x00With\x0aControl\x1fChars", "TitleWithControlChars")]
+    [InlineData("Title\u0000With\u000aControl\u001fChars", "TitleWithControlChars")]
     [InlineData("Multi    Space   Title", "Multi Space Title")]
     public void SanitizeFileName_HardensAdversarialAndReservedNames(string input, string expected)
     {

@@ -49,7 +49,7 @@ public class Stage6ObservabilityAndBenchmarkTests
     }
 
     [Fact]
-    public void RelayPropagatesPlayIdAndLogsRangeTtfbWithoutLeakingUrl()
+    public async Task RelayPropagatesPlayIdAndLogsRangeTtfbWithoutLeakingUrl()
     {
         var logs = new ConcurrentQueue<(LogLevel Level, string Message)>();
         var logger = new ListLogger<AioStreamsSourceController>(logs);
@@ -89,7 +89,7 @@ public class Stage6ObservabilityAndBenchmarkTests
         controller.HttpContext.Request.Method = "GET";
         controller.HttpContext.Request.Headers.Range = "bytes=100-103";
 
-        controller.GetSource(ticket, CancellationToken.None).GetAwaiter().GetResult();
+        await controller.GetSource(ticket, CancellationToken.None);
 
         Assert.Contains(logs, e =>
             e.Level == LogLevel.Debug &&

@@ -176,7 +176,13 @@ public sealed class GlobalFilterAndAuthorizationHardeningTests : IDisposable
     [Fact]
     public async Task SearchActionFilter_BypassesParentScopedSearchesAndUnauthorizedUsers()
     {
-        InstallPluginConfig(new PluginConfiguration { Enabled = true, EnablePersistence = true });
+        InstallPluginConfig(new PluginConfiguration
+        {
+            Enabled = true,
+            EnablePersistence = true,
+            CatalogProvider = CatalogProvider.StremioAddon,
+            StremioCatalogUrl = "https://stremio.test"
+        });
         using var memory = new MemoryCache(new MemoryCacheOptions());
         var cache = new DynamicItemCache(memory, NullLogger<DynamicItemCache>.Instance);
         var restricted = new User("restricted", "test", "test") { Id = Guid.NewGuid() };
@@ -187,7 +193,9 @@ public sealed class GlobalFilterAndAuthorizationHardeningTests : IDisposable
             : throw new NotSupportedException(method.Name));
         var users = Proxy<IUserManager>.Create((method, _) => method.Name == "GetUserById" ? restricted : throw new NotSupportedException(method.Name));
         var guard = new UserPermissionGuard(users, library, null!, cache, memory);
-        var mediarow = new MediarowService(null!, null!, null!, null!, library, memory, NullLogger<MediarowService>.Instance);
+        var direct = new DirectCatalogProvider(null!, null!, NullLogger<DirectCatalogProvider>.Instance);
+        var stremio = new StremioCatalogProvider(null!, memory, NullLogger<StremioCatalogProvider>.Instance);
+        var mediarow = new MediarowService(null!, direct, stremio, null!, library, memory, NullLogger<MediarowService>.Instance);
         var filter = new SearchActionFilter(mediarow, null!, guard, NullLogger<SearchActionFilter>.Instance);
 
         // 1. Parent-scoped search (inside a specific real library) must not rewrite startIndex/limit.

@@ -334,11 +334,12 @@ public class RemainingAuditRegressionTests
         tracker.SaveResumeItem(f.User.Id, movie, 50);
         var response = tracker.GetTrackedItem(f.User.Id, movie.Id)!;
         response.ProviderIds["Imdb"] = "client-change";
-        response.MediaSources![0].Path = "client-change";
+        Assert.Null(response.MediaSources);
+        Assert.Null(response.Path);
         Assert.Equal("tt1234567", movie.ProviderIds["Imdb"]);
         Assert.Equal("https://media.test/original", movie.MediaSources[0].Path);
         Assert.Equal("tt1234567", tracker.GetTrackedItem(f.User.Id, movie.Id)!.ProviderIds["Imdb"]);
-        Assert.Equal("https://media.test/original", tracker.GetTrackedItem(f.User.Id, movie.Id)!.MediaSources![0].Path);
+        Assert.Null(tracker.GetTrackedItem(f.User.Id, movie.Id)!.MediaSources);
     }
 
     [Fact]

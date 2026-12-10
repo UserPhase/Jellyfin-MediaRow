@@ -413,6 +413,7 @@ public sealed class AioStreamsPlaybackTests
         var hasEpisodes = false;
         var library = Proxy<ILibraryManager>.Create((method, args) =>
         {
+            if (method.Name == "FindByPath") return null;
             if (method.Name != "GetItemsResult") throw new NotSupportedException(method.Name);
             var query = Assert.IsType<InternalItemsQuery>(args![0]);
             BaseItem[] items = query.IncludeItemTypes.Contains(BaseItemKind.Episode)

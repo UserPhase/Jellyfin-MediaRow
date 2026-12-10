@@ -155,7 +155,8 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
 
         var nextEpisode = episodes
             .OfType<Episode>()
-            .FirstOrDefault(ep => !ep.IsMissingEpisode &&
+            .FirstOrDefault(ep => !string.IsNullOrEmpty(ep.Path) &&
+                (BaseItem.FileSystem == null || !ep.IsMissingEpisode) &&
                 ep.ParentIndexNumber == season &&
                 ep.IndexNumber == nextEpisodeNumber);
         if (nextEpisode != null)

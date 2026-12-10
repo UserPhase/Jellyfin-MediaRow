@@ -462,7 +462,7 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             librarySeries = _libraryManager.GetItemById(seriesId);
         }
 
-        if (librarySeries?.GetBaseItemKind() == BaseItemKind.Series)
+        if (librarySeries is Series)
         {
             if (TryGetUser(context, out var user))
             {
@@ -689,7 +689,7 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             _playbackResolver != null;
 
         var existing = _persistenceService.FindExistingLibraryItem(seriesItem);
-        if (existing?.GetBaseItemKind() == BaseItemKind.Series)
+        if (existing is Series)
         {
             if (TryGetUser(context, out var user) &&
                 (!existing.IsVisible(user, false) || !existing.IsVisibleStandalone(user)))

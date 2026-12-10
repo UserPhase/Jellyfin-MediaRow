@@ -359,6 +359,7 @@ public sealed class ProxyAndEndpointSecurityTests
         private readonly MediarowPlugin? _original = MediarowPlugin.Instance;
         public readonly string Root = Path.Combine(Path.GetTempPath(), "mediarow-sec-" + Guid.NewGuid().ToString("N"));
         public readonly MemoryCache Memory = new(new MemoryCacheOptions());
+        public readonly BoundedImageCache ImageCache = new();
         public readonly User User = new("caller", "test", "test") { Id = Guid.NewGuid(), MaxParentalRatingScore = 13 };
         public readonly PluginConfiguration Config = new() { Enabled = true };
         public readonly IApplicationPaths Paths;
@@ -400,7 +401,7 @@ public sealed class ProxyAndEndpointSecurityTests
             var subtitles = new SubtitleService(null!, Cache, NullLogger<SubtitleService>.Instance, Paths);
             var http = new DefaultHttpContext();
             if (authenticated) http.User = Principal;
-            return new MediarowController(Cache, subtitles, null!, factory, NullLogger<MediarowController>.Instance, null!, Memory, Guard())
+            return new MediarowController(Cache, subtitles, null!, factory, NullLogger<MediarowController>.Instance, null!, Memory, Guard(), imageCache: ImageCache)
             {
                 ControllerContext = new ControllerContext { HttpContext = http }
             };
@@ -415,6 +416,7 @@ public sealed class ProxyAndEndpointSecurityTests
         {
             typeof(MediarowPlugin).GetProperty(nameof(MediarowPlugin.Instance))!.SetValue(null, _original);
             Memory.Dispose();
+            ImageCache.Dispose();
             if (Directory.Exists(Root)) Directory.Delete(Root, true);
         }
     }
