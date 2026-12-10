@@ -66,13 +66,13 @@ public sealed class AppLibraryFilter : IAsyncActionFilter, IOrderedFilter
 
         if (controller == "UserViews" && action is "GetUserViews" or "GetUserViewsLegacy")
         {
-            await AppendViewsAsync(context, next, session.UserId);
+            await AppendViewsAsync(context, next, session);
             return;
         }
 
         if (controller is "UserLibrary" or "Items" && action is "GetItem" or "GetItemLegacy")
         {
-            AppLibraryDefinition? library = FindLibrary(context, "itemId", session.UserId);
+            AppLibraryDefinition? library = FindLibrary(context, "itemId", session);
             if (library != null)
             {
                 context.Result = new OkObjectResult(_libraries.CreateView(library));
@@ -81,7 +81,7 @@ public sealed class AppLibraryFilter : IAsyncActionFilter, IOrderedFilter
         }
         else if (controller == "UserLibrary" && action is "GetLatestMedia" or "GetLatestMediaLegacy")
         {
-            AppLibraryDefinition? library = FindLibrary(context, "parentId", session.UserId);
+            AppLibraryDefinition? library = FindLibrary(context, "parentId", session);
             if (library != null)
             {
                 IReadOnlyList<BaseItemDto> items = await GetVisibleItemsAsync(session, library, HomeItemContext.DiscoveryRow, cancellationToken);
@@ -91,7 +91,7 @@ public sealed class AppLibraryFilter : IAsyncActionFilter, IOrderedFilter
         }
         else if (controller == "Items" && action is "GetItems" or "GetItemsByUserIdLegacy")
         {
-            AppLibraryDefinition? library = FindLibrary(context, "parentId", session.UserId);
+            AppLibraryDefinition? library = FindLibrary(context, "parentId", session);
             if (library != null)
             {
                 // Native clients search/browse these same virtual libraries. Recommendation preferences
@@ -103,7 +103,7 @@ public sealed class AppLibraryFilter : IAsyncActionFilter, IOrderedFilter
         }
         else if (controller == "Image" && action.StartsWith("GetItemImage", StringComparison.Ordinal))
         {
-            AppLibraryDefinition? library = FindLibrary(context, "itemId", session.UserId);
+            AppLibraryDefinition? library = FindLibrary(context, "itemId", session);
             if (library != null)
             {
                 IReadOnlyList<BaseItemDto> items = await GetVisibleItemsAsync(session, library, HomeItemContext.DiscoveryRow, cancellationToken);
@@ -122,21 +122,24 @@ public sealed class AppLibraryFilter : IAsyncActionFilter, IOrderedFilter
         await next();
     }
 
-    private async Task AppendViewsAsync(ActionExecutingContext context, ActionExecutionDelegate next, Guid userId)
+    private async Task AppendViewsAsync(ActionExecutingContext context, ActionExecutionDelegate next, UserSessionContext session)
     {
         bool presetViewsRequested = context.ActionArguments.TryGetValue("presetViews", out object? preset) &&
             preset is Array { Length: > 0 };
         bool isMediarowWebClient = context.HttpContext.Request.Cookies.TryGetValue(WebClientCookie, out string? cookie) &&
             cookie == "1";
+        bool homeRowsActive = MediarowPlugin.Instance?.Configuration.EnableHomeRows ?? true;
         ActionExecutedContext executed = await next();
-        if (presetViewsRequested || (isMediarowWebClient && !AppLibraryService.ShowInWeb) ||
+        if (presetViewsRequested || (isMediarowWebClient && homeRowsActive && !AppLibraryService.ShowInWeb) ||
             executed.Exception != null || executed.Result is not ObjectResult { Value: QueryResult<BaseItemDto> views } result)
         {
             return;
         }
 
-        IReadOnlyList<AppLibraryDefinition> libraries = _libraries.GetLibraries(userId);
-        if (libraries.Count > 0)
+        AppLibraryDefinition[] libraries = _libraries.GetLibraries(session.UserId)
+            .Where(library => IsLibraryAllowed(session.Rules, library))
+            .ToArray();
+        if (libraries.Length > 0)
         {
             result.Value = new QueryResult<BaseItemDto>((views.Items ?? Array.Empty<BaseItemDto>())
                 .Concat(libraries.Select(_libraries.CreateView))
@@ -144,7 +147,7 @@ public sealed class AppLibraryFilter : IAsyncActionFilter, IOrderedFilter
         }
     }
 
-    private AppLibraryDefinition? FindLibrary(ActionExecutingContext context, string argument, Guid userId)
+    private AppLibraryDefinition? FindLibrary(ActionExecutingContext context, string argument, UserSessionContext session)
     {
         if (!context.ActionArguments.TryGetValue(argument, out object? value))
         {
@@ -152,8 +155,22 @@ public sealed class AppLibraryFilter : IAsyncActionFilter, IOrderedFilter
         }
 
         Guid? id = value as Guid?;
-        return id.HasValue ? _libraries.Find(userId, id.Value) : null;
+        if (!id.HasValue)
+        {
+            return null;
+        }
+
+        AppLibraryDefinition? library = _libraries.Find(session.UserId, id.Value);
+        return library != null && IsLibraryAllowed(session.Rules, library) ? library : null;
     }
+
+    public static bool IsLibraryAllowed(ParentalRuleSet rules, AppLibraryDefinition library) =>
+        library.Category switch
+        {
+            "Movies" => rules.CanBrowseVirtualMovies,
+            "Anime" => rules.CanBrowseVirtualAnime,
+            _ => rules.CanBrowseVirtualSeries
+        };
 
     private async Task<IReadOnlyList<BaseItemDto>> GetVisibleItemsAsync(
         UserSessionContext session,

@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Models;
+using Jellyfin.Plugin.Mediarow.Services;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
@@ -46,6 +47,7 @@ public class StremioCatalogProvider : ICatalogProvider
         CancellationToken cancellationToken)
         where T : class
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (_cache.TryGetValue<T>(cacheKey, out var cached) && cached != null)
         {
             return cached;
@@ -55,6 +57,11 @@ public class StremioCatalogProvider : ICatalogProvider
         {
             try
             {
+                if (_cache.TryGetValue<T>(cacheKey, out var recent) && recent != null)
+                {
+                    return recent;
+                }
+
                 var (value, cacheFor) = await fetch().ConfigureAwait(false);
                 if (cacheFor.HasValue)
                 {
@@ -174,8 +181,8 @@ public class StremioCatalogProvider : ICatalogProvider
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[StremioCatalog] Failed to browse Home catalog for {Type} and {Genre}",
-                contentType, genre ?? "Popular");
+            _logger.LogError("[StremioCatalog] Failed to browse Home catalog for {Type} and {Genre} ({ErrorType})",
+                contentType, genre ?? "Popular", ex.GetType().Name);
             return Array.Empty<CatalogItem>();
         }
     }
@@ -218,11 +225,11 @@ public class StremioCatalogProvider : ICatalogProvider
         }
 
         var url = BuildCatalogUrl(GetBaseUrl(), type, catalogId, genre, skip);
-        var client = CreateClient();
         var result = await GetOrFetchAsync<CatalogFetchResult>("stremio:home:" + url, async () =>
         {
             try
             {
+                using var client = CreateClient();
                 using var response = await client.GetAsync(url, CancellationToken.None).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
@@ -384,10 +391,11 @@ public class StremioCatalogProvider : ICatalogProvider
     /// </summary>
     public void InvalidateMeta(string type, string id)
     {
-        _cache.Remove($"{MetaCachePrefix}{type}:{id}");
+        _cache.Remove($"{MetaCachePrefix}{GetBaseUrl()}/meta/{type}/{id}.json");
     }
 
     private sealed record CatalogFetchResult(IReadOnlyList<CatalogItem>? Items);
+    private sealed record MetaFetchResult(CatalogItemDetails? Details);
 
     private Task<JsonDocument> GetManifestAsync(HttpClient client, CancellationToken cancellationToken)
     {
@@ -454,7 +462,7 @@ public class StremioCatalogProvider : ICatalogProvider
             // A shared uncancelled fetch lets a slow search finish and warm the cache after its caller gives up.
             var results = await GetOrFetchAsync<IReadOnlyList<CatalogItem>>(cacheKey, async () =>
             {
-                _logger.LogDebug("[StremioCatalog] Searching: {Url}", url);
+                _logger.LogDebug("[StremioCatalog] Searching catalog {CatalogId} ({Type}) for '{Query}'", catalogId, type, query);
                 using var response = await client.GetAsync(url, CancellationToken.None).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
@@ -482,7 +490,7 @@ public class StremioCatalogProvider : ICatalogProvider
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[StremioCatalog] Error searching for {Type}: {Query}", type, query);
+            _logger.LogError("[StremioCatalog] Error searching for {Type}: {Query} ({ErrorType})", type, query, ex.GetType().Name);
             return Array.Empty<CatalogItem>();
         }
     }
@@ -514,7 +522,7 @@ public class StremioCatalogProvider : ICatalogProvider
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "[StremioCatalog] Could not read search catalogs from the manifest");
+            _logger.LogDebug("[StremioCatalog] Could not read search catalogs from the manifest ({ErrorType})", ex.GetType().Name);
         }
 
         return "search";
@@ -550,60 +558,37 @@ public class StremioCatalogProvider : ICatalogProvider
         string id,
         CancellationToken cancellationToken)
     {
-        if (!IsConfigured)
+        var baseUrl = GetBaseUrl();
+        if (string.IsNullOrEmpty(baseUrl))
         {
-            _logger.LogDebug("[StremioCatalog] Not configured, skipping meta lookup");
             return null;
         }
 
-        // Check cache first
-        var cacheKey = $"{MetaCachePrefix}{type}:{id}";
-        if (_cache.TryGetValue<CatalogItemDetails>(cacheKey, out var cachedMeta) && cachedMeta != null)
+        var url = $"{baseUrl}/meta/{type}/{id}.json";
+        var result = await GetOrFetchAsync<MetaFetchResult>(MetaCachePrefix + url, async () =>
         {
-            _logger.LogDebug("[StremioCatalog] Cache hit for {Type} meta: {Id}", type, id);
-            return cachedMeta;
-        }
-
-        try
-        {
-            var client = CreateClient();
-            var baseUrl = GetBaseUrl();
-
-            // Stremio meta format: /meta/{type}/{id}.json
-            var url = $"{baseUrl}/meta/{type}/{id}.json";
-
-            _logger.LogDebug("[StremioCatalog] Fetching meta: {Url}", url);
-
-            var response = await client.GetAsync(url, cancellationToken);
-
-            if (!response.IsSuccessStatusCode)
+            try
             {
-                _logger.LogWarning("[StremioCatalog] Meta lookup failed with status {StatusCode} for {Type}: {Id}",
-                    response.StatusCode, type, id);
-                return null;
-            }
+                using var client = CreateClient();
+                using var response = await client.GetAsync(url).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("[StremioCatalog] Meta lookup returned {StatusCode} for {Type} {Id}", response.StatusCode, type, id);
+                    return (new MetaFetchResult(null), response.StatusCode == System.Net.HttpStatusCode.NotFound ? TimeSpan.FromSeconds(30) : null);
+                }
 
-            var metaResponse = await response.Content.ReadFromJsonAsync<StremioMetaResponse>(cancellationToken);
-            if (metaResponse?.Meta == null)
+                var body = await response.Content.ReadFromJsonAsync<StremioMetaResponse>().ConfigureAwait(false);
+                return body?.Meta == null
+                    ? (new MetaFetchResult(null), TimeSpan.FromSeconds(30))
+                    : (new MetaFetchResult(ConvertMetaToCatalogItemDetails(body.Meta, type)), CacheDuration);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
             {
-                _logger.LogWarning("[StremioCatalog] Meta response was empty for {Type}: {Id}", type, id);
-                return null;
+                _logger.LogWarning("[StremioCatalog] Meta lookup failed for {Type} {Id} ({ErrorType})", type, id, ex.GetType().Name);
+                return (new MetaFetchResult(null), null);
             }
-
-            var details = ConvertMetaToCatalogItemDetails(metaResponse.Meta, type);
-
-            // Cache the result
-            _cache.Set(cacheKey, details, CacheDuration);
-
-            _logger.LogDebug("[StremioCatalog] Meta fetched for {Type}: {Id}", type, id);
-
-            return details;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "[StremioCatalog] Error fetching meta for {Type}: {Id}", type, id);
-            return null;
-        }
+        }, cancellationToken).ConfigureAwait(false);
+        return result.Details;
     }
 
     // ==================== Conversion Methods ====================
@@ -621,9 +606,9 @@ public class StremioCatalogProvider : ICatalogProvider
             ImdbId = preview.Id.StartsWith("tt", StringComparison.OrdinalIgnoreCase) ? preview.Id : null,
             Name = preview.Name,
             Overview = preview.Description,
-            PosterUrl = preview.Poster,
-            BackdropUrl = preview.Background,
-            LogoUrl = preview.Logo,
+            PosterUrl = SanitizeImageUrl(preview.Poster),
+            BackdropUrl = SanitizeImageUrl(preview.Background),
+            LogoUrl = SanitizeImageUrl(preview.Logo),
             Year = preview.ParsedYear,
             Rating = preview.ParsedRating,
             Type = contentType,
@@ -644,8 +629,8 @@ public class StremioCatalogProvider : ICatalogProvider
             ImdbId = meta.ImdbId ?? (meta.Id.StartsWith("tt", StringComparison.OrdinalIgnoreCase) ? meta.Id : null),
             Name = meta.Name,
             Overview = meta.Description,
-            PosterUrl = meta.Poster,
-            BackdropUrl = meta.Background,
+            PosterUrl = SanitizeImageUrl(meta.Poster),
+            BackdropUrl = SanitizeImageUrl(meta.Background),
             Year = meta.ParsedYear,
             ReleaseDate = meta.ParsedReleaseDate,
             Rating = meta.ParsedRating,
@@ -655,7 +640,7 @@ public class StremioCatalogProvider : ICatalogProvider
             Genres = meta.Genres ?? new List<string>(),
             Directors = meta.Director ?? new List<string>(),
             Writers = meta.Writer ?? new List<string>(),
-            LogoUrl = meta.Logo,
+            LogoUrl = SanitizeImageUrl(meta.Logo),
             Countries = !string.IsNullOrEmpty(meta.Country)
                 ? new List<string> { meta.Country }
                 : new List<string>()
@@ -687,7 +672,7 @@ public class StremioCatalogProvider : ICatalogProvider
                     Name = v.BestTitle,
                     Overview = v.BestOverview,
                     AirDate = v.ParsedAirDate,
-                    ImageUrl = v.Thumbnail
+                    ImageUrl = SanitizeImageUrl(v.Thumbnail)
                 })
                 .ToList();
 
@@ -707,4 +692,7 @@ public class StremioCatalogProvider : ICatalogProvider
 
         return details;
     }
+
+    private static string? SanitizeImageUrl(string? url) =>
+        OutboundHttpSecurity.TryValidateUri(url, out var uri) ? uri.AbsoluteUri : null;
 }

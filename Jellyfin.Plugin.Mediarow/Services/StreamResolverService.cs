@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -98,23 +100,47 @@ public class HttpStreamHealthProbe(IHttpClientFactory httpClientFactory) : IStre
 
     private async Task<StreamHealthResult> CheckOnceAsync(StreamCandidate candidate, CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(AttemptTimeout);
-        using var client = httpClientFactory.CreateClient(nameof(HttpStreamHealthProbe));
-        client.Timeout = Timeout.InfiniteTimeSpan;
-        using var request = new HttpRequestMessage(HttpMethod.Get, candidate.Url);
-        foreach (var header in candidate.Headers)
+        if (!OutboundHttpSecurity.TryValidateUri(candidate.Url, out var initialUri))
         {
-            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            return new StreamHealthResult(StreamHealth.Unplayable, null, "Stream URL targets a blocked or invalid address");
         }
 
-        request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+        using var client = httpClientFactory.CreateClient(OutboundHttpSecurity.ProbeClientName);
+        client.Timeout = Timeout.InfiniteTimeSpan;
         try
         {
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
-            return Classify((int)response.StatusCode, response.Content.Headers.ContentType?.MediaType);
+            var (response, _) = await OutboundHttpSecurity.SendWithValidatedRedirectsAsync(
+                client,
+                initialUri,
+                (uri, sameOrigin) =>
+                {
+                    var request = new HttpRequestMessage(HttpMethod.Get, uri);
+                    if (sameOrigin)
+                    {
+                        foreach (var header in candidate.Headers)
+                        {
+                            if (OutboundHttpSecurity.IsAllowedProxyRequestHeader(header.Key, header.Value))
+                            {
+                                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                            }
+                        }
+                    }
+
+                    request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+                    return request;
+                },
+                AttemptTimeout,
+                cancellationToken).ConfigureAwait(false);
+            using (response)
+            {
+                return Classify((int)response.StatusCode, response.Content.Headers.ContentType?.MediaType);
+            }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return new StreamHealthResult(StreamHealth.Transient, null, $"No response within {AttemptTimeout.TotalSeconds:0} seconds");
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.GatewayTimeout)
         {
             return new StreamHealthResult(StreamHealth.Transient, null, $"No response within {AttemptTimeout.TotalSeconds:0} seconds");
         }
@@ -128,7 +154,7 @@ public class HttpStreamHealthProbe(IHttpClientFactory httpClientFactory) : IStre
     {
         if (status is >= 200 and < 300)
         {
-            // Debrid and CDN error pages are often served as 200 text/html.
+            // Upstream CDN error pages are often served as 200 text/html.
             return contentType?.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) == true
                 ? new StreamHealthResult(StreamHealth.Unplayable, status, "Returned a web page instead of media")
                 : StreamHealthResult.Ok(status);
@@ -181,6 +207,7 @@ public class StreamResolverService
     private readonly IStreamHealthProbe? _healthProbe;
     private readonly ILogger<StreamResolverService> _logger;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastRefresh = new(StringComparer.Ordinal);
+    private readonly ConditionalWeakTable<AIOStreamsResponse, CandidateProjection> _candidateCache = new();
 
     public StreamResolverService(IAIOStreamsClient client, IStreamHealthProbe? healthProbe, ILogger<StreamResolverService> logger)
     {
@@ -209,15 +236,123 @@ public class StreamResolverService
             _client.InvalidateStreams(title.ImdbId, title.Season, title.Episode);
         }
 
-        var response = title.IsEpisode
-            ? await _client.GetEpisodeStreamsAsync(title.ImdbId, title.Season!.Value, title.Episode!.Value, cancellationToken).ConfigureAwait(false)
-            : await _client.GetMovieStreamsAsync(title.ImdbId, cancellationToken).ConfigureAwait(false);
+        var started = Stopwatch.GetTimestamp();
+        var cached = !refreshed ? GetCachedResponse(title) : null;
+        var response = cached ?? await FetchResponseAsync(title, cancellationToken).ConfigureAwait(false);
         if (response?.Streams == null)
         {
             throw new InvalidOperationException("AIOStreams returned no stream response.");
         }
 
-        return new StreamResolution(itemId, title, BuildCandidates(itemId, response.Streams, preferredLanguages), refreshed);
+        var resolution = new StreamResolution(itemId, title, GetCandidates(itemId, response, preferredLanguages), refreshed);
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug("[Mediarow] Resolved streams for item {ItemId} ({Cache}) in {Elapsed:F3} ms with {Count} candidates",
+                itemId, cached != null ? "cache hit" : "lookup", Stopwatch.GetElapsedTime(started).TotalMilliseconds, resolution.Candidates.Count);
+        }
+        return resolution;
+    }
+
+    internal async Task PrefetchAsync(StreamTitle title, CancellationToken cancellationToken)
+        => await FetchResponseAsync(title, cancellationToken).ConfigureAwait(false);
+
+    internal StreamResolution? GetCachedResolution(Guid itemId, StreamTitle title, IReadOnlyList<string> preferredLanguages)
+    {
+        var response = GetCachedResponse(title);
+        return response == null ? null : new StreamResolution(itemId, title, GetCandidates(itemId, response, preferredLanguages), false);
+    }
+
+    private const int MaxProjectionsPerResponse = 4;
+    private const int RefreshPruneThreshold = 64;
+
+    private IReadOnlyList<StreamCandidate> GetCandidates(Guid itemId, AIOStreamsResponse response, IReadOnlyList<string> preferredLanguages)
+    {
+        if (_client is not AIOStreamsClient)
+        {
+            return BuildCandidates(itemId, response.Streams, preferredLanguages);
+        }
+
+        // Keep up to a small bounded number of language projections per addon response so multi-user servers
+        // do not thrash on alternating language profiles while expiring automatically with the response.
+        var projection = _candidateCache.GetValue(response, static _ => new CandidateProjection());
+        if (projection.TryGet(itemId, preferredLanguages, out var cachedCandidates))
+        {
+            return cachedCandidates;
+        }
+
+        var candidates = Array.AsReadOnly(BuildCandidates(itemId, response.Streams, preferredLanguages).ToArray());
+        projection.Store(itemId, preferredLanguages, candidates, MaxProjectionsPerResponse);
+        return candidates;
+    }
+
+    private sealed class CandidateProjection
+    {
+        private readonly object _lock = new();
+        private readonly List<RankedCandidates> _entries = [];
+
+        public bool TryGet(Guid itemId, IReadOnlyList<string> languages, out IReadOnlyList<StreamCandidate> candidates)
+        {
+            lock (_lock)
+            {
+                for (var i = 0; i < _entries.Count; i++)
+                {
+                    var entry = _entries[i];
+                    if (entry.ItemId == itemId && entry.Languages.SequenceEqual(languages, StringComparer.Ordinal))
+                    {
+                        if (i > 0)
+                        {
+                            _entries.RemoveAt(i);
+                            _entries.Insert(0, entry);
+                        }
+
+                        candidates = entry.Candidates;
+                        return true;
+                    }
+                }
+            }
+
+            candidates = null!;
+            return false;
+        }
+
+        public void Store(Guid itemId, IReadOnlyList<string> languages, IReadOnlyList<StreamCandidate> candidates, int maxEntries)
+        {
+            var entry = new RankedCandidates(itemId, languages.ToArray(), candidates);
+            lock (_lock)
+            {
+                for (var i = 0; i < _entries.Count; i++)
+                {
+                    if (_entries[i].ItemId == itemId && _entries[i].Languages.SequenceEqual(languages, StringComparer.Ordinal))
+                    {
+                        _entries.RemoveAt(i);
+                        break;
+                    }
+                }
+
+                _entries.Insert(0, entry);
+                if (_entries.Count > maxEntries)
+                {
+                    _entries.RemoveRange(maxEntries, _entries.Count - maxEntries);
+                }
+            }
+        }
+    }
+
+    private sealed record RankedCandidates(Guid ItemId, string[] Languages, IReadOnlyList<StreamCandidate> Candidates);
+
+    private AIOStreamsResponse? GetCachedResponse(StreamTitle title)
+        => (_client as AIOStreamsClient)?.GetCachedResolutionResponse(title.ImdbId, title.Season, title.Episode);
+
+    private async Task<AIOStreamsResponse?> FetchResponseAsync(StreamTitle title, CancellationToken cancellationToken)
+    {
+        if (_client is AIOStreamsClient client)
+        {
+            return await client.GetResolutionResponseAsync(title.ImdbId, title.Season, title.Episode, cancellationToken).ConfigureAwait(false);
+        }
+
+        return title.IsEpisode
+            ? await _client.GetEpisodeStreamsAsync(title.ImdbId, title.Season!.Value, title.Episode!.Value, cancellationToken).ConfigureAwait(false)
+            : await _client.GetMovieStreamsAsync(title.ImdbId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Finds a source, refreshing the addon response once if the id is not in the cached list.</summary>
@@ -262,7 +397,16 @@ public class StreamResolverService
         var stopwatch = Stopwatch.StartNew();
         var attempts = new List<StreamOpenAttempt>();
 
-        var (resolution, requested) = await FindAsync(itemId, title, preferredLanguages, requestedSourceId, cancellationToken).ConfigureAwait(false);
+        StreamResolution resolution;
+        StreamCandidate? requested;
+        try
+        {
+            (resolution, requested) = await FindAsync(itemId, title, preferredLanguages, requestedSourceId, budget.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && budget.IsCancellationRequested)
+        {
+            throw new StreamResolutionException("Playback start time limit reached while resolving streams.", attempts);
+        }
         var refreshed = resolution.Refreshed;
         if (resolution.Candidates.Count == 0)
         {
@@ -300,12 +444,9 @@ public class StreamResolverService
                 try
                 {
                     var value = await open(candidate, budget.Token).ConfigureAwait(false);
-                    if (candidate.SourceId != requestedSourceId || attempts.Count > 0)
-                    {
-                        _logger.LogInformation(
-                            "[Mediarow] Opened stream {SourceId} for item {ItemId} after {Failed} failed attempt(s) in {Elapsed} ms",
-                            candidate.SourceId, itemId, attempts.Count, stopwatch.ElapsedMilliseconds);
-                    }
+                    _logger.LogDebug(
+                        "[Mediarow] Opened stream {SourceId} for item {ItemId} after {Failed} failed attempt(s) in {Elapsed} ms",
+                        candidate.SourceId, itemId, attempts.Count, stopwatch.ElapsedMilliseconds);
 
                     return new StreamOpenResult<T>(value, candidate, attempts, refreshed);
                 }
@@ -324,18 +465,35 @@ public class StreamResolverService
                     break;
                 }
 
-                var health = _healthProbe == null
-                    ? new StreamHealthResult(StreamHealth.Unplayable, null, Describe(failure))
-                    : await _healthProbe.CheckAsync(candidate, budget.Token).ConfigureAwait(false);
+                StreamHealthResult health;
+                try
+                {
+                    health = _healthProbe == null
+                        ? new StreamHealthResult(StreamHealth.Unplayable, null, Describe(failure))
+                        : await _healthProbe.CheckAsync(candidate, budget.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && budget.IsCancellationRequested)
+                {
+                    attempts.Add(new StreamOpenAttempt(candidate.SourceId, candidate.DisplayName, "Stopped: playback start time limit reached"));
+                    break;
+                }
                 _logger.LogWarning(
-                    "[Mediarow] Stream {SourceId} for item {ItemId} failed to open ({ErrorType}); link health: {Health} {Status}",
-                    candidate.SourceId, itemId, failure.GetType().Name, health.Health, health.StatusCode);
+                    "[Mediarow] Stream {SourceId} for item {ItemId} failed to open ({ErrorType}) after {Elapsed} ms; link health: {Health} {Status}",
+                    candidate.SourceId, itemId, failure.GetType().Name, stopwatch.ElapsedMilliseconds, health.Health, health.StatusCode);
 
                 if (!retried && health.Health == StreamHealth.Expired && !refreshed)
                 {
                     retried = true;
                     refreshed = true;
-                    resolution = await ResolveAsync(itemId, title, preferredLanguages, true, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        resolution = await ResolveAsync(itemId, title, preferredLanguages, true, budget.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && budget.IsCancellationRequested)
+                    {
+                        attempts.Add(new StreamOpenAttempt(candidate.SourceId, candidate.DisplayName, "Stopped: playback start time limit reached"));
+                        break;
+                    }
                     var renewed = resolution.FindByStableKey(stableKey);
                     if (renewed != null && !renewed.Url.Equals(candidate.Url, StringComparison.Ordinal))
                     {
@@ -371,6 +529,11 @@ public class StreamResolverService
     private bool TryBeginRefresh(StreamTitle title)
     {
         var now = DateTimeOffset.UtcNow;
+        if (_lastRefresh.Count > RefreshPruneThreshold)
+        {
+            PruneStaleRefreshes(now);
+        }
+
         var key = title.ToString();
         while (true)
         {
@@ -393,6 +556,17 @@ public class StreamResolverService
         }
     }
 
+    private void PruneStaleRefreshes(DateTimeOffset now)
+    {
+        foreach (var pair in _lastRefresh)
+        {
+            if (now - pair.Value >= RefreshCooldown)
+            {
+                _lastRefresh.TryRemove(new KeyValuePair<string, DateTimeOffset>(pair.Key, pair.Value));
+            }
+        }
+    }
+
     public static IReadOnlyList<StreamCandidate> BuildCandidates(Guid itemId, IEnumerable<AIOStream?> streams, IReadOnlyList<string> preferredLanguages)
     {
         var ordered = StreamLanguageDetector.OrderByLanguages(
@@ -403,16 +577,15 @@ public class StreamResolverService
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var stream in ordered)
         {
-            if (stream == null || !Uri.TryCreate(stream.Url, UriKind.Absolute, out var uri) ||
-                uri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(uri.UserInfo))
+            if (stream == null || !OutboundHttpSecurity.TryValidateUri(stream.Url, out _))
             {
                 continue;
             }
 
-            var headers = stream.BehaviorHints?.ProxyHeaders?.Request ?? new Dictionary<string, string>();
-            if (headers.Any(header => string.IsNullOrWhiteSpace(header.Key) ||
-                header.Key.Any(character => !char.IsAsciiLetterOrDigit(character) && !"!#$%&'*+-.^_`|~".Contains(character)) ||
-                header.Value == null || header.Value.Any(character => character is '\r' or '\n')))
+            IReadOnlyDictionary<string, string> headers = stream.BehaviorHints?.ProxyHeaders?.Request is { Count: > 0 } requestHeaders
+                ? requestHeaders
+                : FrozenDictionary<string, string>.Empty;
+            if (headers.Any(header => !OutboundHttpSecurity.IsAllowedProxyRequestHeader(header.Key, header.Value)))
             {
                 continue;
             }
@@ -428,7 +601,9 @@ public class StreamResolverService
                 sourceId,
                 stableKey,
                 stream.Url!,
-                new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase),
+                headers.Count == 0
+                    ? FrozenDictionary<string, string>.Empty
+                    : new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase).ToFrozenDictionary(StringComparer.OrdinalIgnoreCase),
                 stream.DisplayName,
                 stream.BehaviorHints?.Filename,
                 stream.BehaviorHints?.VideoSize is > 0 ? stream.BehaviorHints.VideoSize : null,
@@ -439,22 +614,25 @@ public class StreamResolverService
     }
 
     /// <summary>
-    /// Debrid links are re-signed on every lookup, so the file (service tag, filename, size) is the identity when the
+    /// Signed upstream links are refreshed on every lookup, so the file (service tag, filename, size) is the identity when the
     /// addon provides a filename. Without one, the exact URL and headers are the only safe identity.
     /// </summary>
     public static string GetStableKey(AIOStream stream, IReadOnlyDictionary<string, string> headers)
     {
         var filename = stream.BehaviorHints?.Filename?.Trim();
-        if (string.IsNullOrEmpty(filename))
-        {
-            return "url:" + stream.Url + "\n" + string.Join("\n", headers.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => $"{pair.Key}:{pair.Value}"));
-        }
-
         var match = ServiceTag.Match(stream.Name ?? string.Empty);
         var service = match.Success
             ? new string(match.Groups[1].Value.Where(char.IsAsciiLetterOrDigit).ToArray()).ToUpperInvariant()
             : string.Empty;
         var size = stream.BehaviorHints?.VideoSize is > 0 ? stream.BehaviorHints.VideoSize.Value.ToString(CultureInfo.InvariantCulture) : string.Empty;
+
+        // Only use the file-identity key when a filename is paired with a service tag or file size;
+        // otherwise generic filenames (e.g. "video.mkv") from distinct hosts would collide and be dropped.
+        if (string.IsNullOrEmpty(filename) || (string.IsNullOrEmpty(service) && string.IsNullOrEmpty(size)))
+        {
+            return "url:" + stream.Url + "\n" + string.Join("\n", headers.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => $"{pair.Key}:{pair.Value}"));
+        }
+
         return $"file:{service}|{filename.ToLowerInvariant()}|{size}";
     }
 }

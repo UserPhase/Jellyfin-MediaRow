@@ -54,8 +54,38 @@ public class SearchActionFilter : IAsyncActionFilter, IOrderedFilter
             return;
         }
 
-        // Get requested item types
+        // Searches scoped to a specific real library (parentId) should not stall on or merge global virtual results.
+        if (context.ActionArguments.TryGetValue("parentId", out var parentObj) &&
+            parentObj is Guid parentId && parentId != Guid.Empty)
+        {
+            await next();
+            return;
+        }
+
+        // Resolve the target user (honoring userId for administrators) before starting upstream catalog requests
+        // or expanding local query pagination.
+        Guid requestedUserId = context.ActionArguments.TryGetValue("userId", out var userIdObj) && userIdObj is Guid parsedUserId
+            ? parsedUserId
+            : Guid.Empty;
+        UserAccessResult access = _guard.Resolve(context.HttpContext.User, requestedUserId);
+        if (!access.Succeeded)
+        {
+            await next();
+            return;
+        }
+
+        UserSessionContext session = access.Context!;
+
+        // Get requested item types and narrow to virtual categories the target user is allowed to browse
         var requestedTypes = context.GetRequestedItemTypes();
+        if (!session.Rules.CanBrowseVirtualMovies)
+        {
+            requestedTypes.Remove(Jellyfin.Data.Enums.BaseItemKind.Movie);
+        }
+        if (!session.Rules.CanBrowseVirtualSeries && !session.Rules.CanBrowseVirtualAnime)
+        {
+            requestedTypes.Remove(Jellyfin.Data.Enums.BaseItemKind.Series);
+        }
         if (requestedTypes.Count == 0)
         {
             await next();
@@ -115,14 +145,14 @@ public class SearchActionFilter : IAsyncActionFilter, IOrderedFilter
         try
         {
             var unseen = CatalogDuplicateFilter.ExcludeKnown(dynamicResults, originalResults.Items);
-            UserAccessResult access = _guard.Resolve(context.HttpContext.User);
-            if (access.Succeeded)
+            // Re-check target session after awaiting catalog search; project per-user copies so resume data
+            // never lands on (or leaks from) shared cached catalog DTOs.
+            UserAccessResult currentAccess = _guard.Resolve(context.HttpContext.User, session.UserId);
+            if (currentAccess.Succeeded)
             {
-                // Catalog results may be shared cache instances: filter by the caller's rules, then project
-                // per-user copies so resume data never lands on (or leaks from) the shared objects.
-                UserSessionContext session = access.Context!;
-                IReadOnlyDictionary<Guid, long> resumeTicks = _virtualResumeTracker.GetResumeTicksForUser(session.UserId);
-                filteredDynamicResults = _guard.FilterVisible(session, unseen)
+                UserSessionContext currentSession = currentAccess.Context!;
+                IReadOnlyDictionary<Guid, long> resumeTicks = _virtualResumeTracker.GetResumeTicksForUser(currentSession.UserId);
+                filteredDynamicResults = _guard.FilterVisible(currentSession, unseen)
                     .Select(result => VirtualItemProjection.ForUser(
                         result,
                         resumeTicks.TryGetValue(result.Id, out long ticks)

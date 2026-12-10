@@ -62,7 +62,14 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
         var config = MediarowPlugin.Instance?.Configuration;
         if (config == null) return (null, null);
 
-        // Try reading from Jellyfin's OpenSubtitles plugin config
+        // Prefer Mediarow's own configured OpenSubtitles credentials.
+        if (!string.IsNullOrWhiteSpace(config.OpenSubtitlesUsername) &&
+            !string.IsNullOrWhiteSpace(config.OpenSubtitlesPassword))
+        {
+            return (config.OpenSubtitlesUsername.Trim(), config.OpenSubtitlesPassword);
+        }
+
+        // Only read another plugin's XML file if the administrator explicitly opted in.
         if (config.UseJellyfinOpenSubtitlesCredentials)
         {
             return ReadJellyfinOpenSubtitlesCredentials();
@@ -81,7 +88,13 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
 
             if (!File.Exists(configPath))
             {
-                _logger.LogDebug("[OpenSubtitles] Jellyfin OpenSubtitles config not found: {Path}", configPath);
+                _logger.LogDebug("[OpenSubtitles] Jellyfin OpenSubtitles config not found");
+                return (null, null);
+            }
+
+            if ((File.GetAttributes(configPath) & FileAttributes.ReparsePoint) != 0)
+            {
+                _logger.LogWarning("[OpenSubtitles] Refused to read symlinked OpenSubtitles config");
                 return (null, null);
             }
 
@@ -100,7 +113,7 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "[OpenSubtitles] Failed to read Jellyfin OpenSubtitles config");
+            _logger.LogWarning("[OpenSubtitles] Failed to read Jellyfin OpenSubtitles config ({ErrorType})", ex.GetType().Name);
             return (null, null);
         }
     }
@@ -139,12 +152,11 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
                 Password = password
             };
 
-            var response = await client.PostAsJsonAsync($"{BaseUrl}/login", request, cancellationToken);
+            using var response = await client.PostAsJsonAsync($"{BaseUrl}/login", request, cancellationToken);
 
             if (!response.IsSuccessStatusCode)
             {
-                var error = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogWarning("[OpenSubtitles] Login failed: {StatusCode} - {Error}", response.StatusCode, error);
+                _logger.LogWarning("[OpenSubtitles] Login failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return null;
             }
 
@@ -228,12 +240,11 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
             _logger.LogDebug("[OpenSubtitles] Searching for movie: {ImdbId}, languages: {Languages}",
                 normalizedImdb, languagesParam);
 
-            var response = await client.GetAsync(url, cancellationToken);
+            using var response = await client.GetAsync(url, cancellationToken);
 
             if (!response.IsSuccessStatusCode)
             {
-                var error = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogWarning("[OpenSubtitles] Search failed: {StatusCode} - {Error}", response.StatusCode, error);
+                _logger.LogWarning("[OpenSubtitles] Search failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return new List<OpenSubtitlesResult>();
             }
 
@@ -247,7 +258,7 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[OpenSubtitles] Error searching for movie: {ImdbId}", normalizedImdb);
+            _logger.LogError("[OpenSubtitles] Error searching for movie {ImdbId} ({ErrorType})", normalizedImdb, ex.GetType().Name);
             return new List<OpenSubtitlesResult>();
         }
     }
@@ -285,12 +296,11 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
             _logger.LogDebug("[OpenSubtitles] Searching for episode: {ImdbId} S{Season}E{Episode}, languages: {Languages}",
                 normalizedImdb, season, episode, languagesParam);
 
-            var response = await client.GetAsync(url, cancellationToken);
+            using var response = await client.GetAsync(url, cancellationToken);
 
             if (!response.IsSuccessStatusCode)
             {
-                var error = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogWarning("[OpenSubtitles] Search failed: {StatusCode} - {Error}", response.StatusCode, error);
+                _logger.LogWarning("[OpenSubtitles] Episode search failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return new List<OpenSubtitlesResult>();
             }
 
@@ -305,8 +315,8 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[OpenSubtitles] Error searching for episode: {ImdbId} S{Season}E{Episode}",
-                normalizedImdb, season, episode);
+            _logger.LogError("[OpenSubtitles] Error searching for episode {ImdbId} S{Season}E{Episode} ({ErrorType})",
+                normalizedImdb, season, episode, ex.GetType().Name);
             return new List<OpenSubtitlesResult>();
         }
     }
@@ -333,13 +343,11 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
 
             // Step 1: Request download link
             var downloadRequest = new OpenSubtitlesDownloadRequest { FileId = fileId };
-            var response = await client.PostAsJsonAsync($"{BaseUrl}/download", downloadRequest, cancellationToken);
+            using var response = await client.PostAsJsonAsync($"{BaseUrl}/download", downloadRequest, cancellationToken);
 
             if (!response.IsSuccessStatusCode)
             {
-                var error = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogWarning("[OpenSubtitles] Download request failed: {StatusCode} - {Error}",
-                    response.StatusCode, error);
+                _logger.LogWarning("[OpenSubtitles] Download request failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return null;
             }
 
@@ -364,7 +372,7 @@ public class OpenSubtitlesClient : IOpenSubtitlesClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[OpenSubtitles] Error downloading subtitle file: {FileId}", fileId);
+            _logger.LogError("[OpenSubtitles] Error downloading subtitle file {FileId} ({ErrorType})", fileId, ex.GetType().Name);
             return null;
         }
     }

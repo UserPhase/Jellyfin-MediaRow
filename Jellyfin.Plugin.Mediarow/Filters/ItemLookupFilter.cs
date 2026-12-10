@@ -8,6 +8,7 @@ using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.MediaInfo;
+using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -33,7 +34,6 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
     private readonly VirtualResumeTracker _virtualResumeTracker;
     private readonly ILogger<ItemLookupFilter> _logger;
     private readonly DynamicAioStreamsMediaSourceProvider _nativeAioProvider;
-    private readonly IMediaSourceManager _mediaSourceManager;
     private readonly PlaybackItemResolver _playbackResolver;
     private readonly UserPermissionGuard _guard;
     private readonly EpisodeSyncService _episodeSync;
@@ -68,7 +68,6 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         VirtualResumeTracker virtualResumeTracker,
         ILogger<ItemLookupFilter> logger,
         DynamicAioStreamsMediaSourceProvider nativeAioProvider,
-        IMediaSourceManager mediaSourceManager,
         PlaybackItemResolver playbackResolver,
         UserPermissionGuard guard,
         EpisodeSyncService episodeSync)
@@ -86,36 +85,31 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         _virtualResumeTracker = virtualResumeTracker;
         _logger = logger;
         _nativeAioProvider = nativeAioProvider;
-        _mediaSourceManager = mediaSourceManager;
         _playbackResolver = playbackResolver;
     }
 
     // Run before other filters
     public int Order => 0;
 
-    // Details pages wait for AIOStreams at most until this point of the request (cached lookups return instantly).
-    private static readonly TimeSpan DetailsStreamBudget = TimeSpan.FromMilliseconds(1000);
-    private static readonly TimeSpan MinimumStreamWait = TimeSpan.FromMilliseconds(250);
-
-    /// <summary>
-    /// Builds the version list for a persisted item and warms the probe of its first stream. Runs without the
-    /// request's cancellation so a details page that stops waiting still leaves the result cached for Play.
-    /// </summary>
-    private async Task<MediaSourceInfo[]> LoadStreamChoicesAsync(MediaBrowser.Controller.Entities.BaseItem libraryItem)
-    {
-        var candidates = (await _nativeAioProvider.GetMediaSources(libraryItem, CancellationToken.None).ConfigureAwait(false)).ToArray();
-        var nativeSources = await _mediaSourceManager.GetPlaybackMediaSources(
-            libraryItem, null!, false, false, CancellationToken.None).ConfigureAwait(false);
-        var sources = nativeSources.Where(source => candidates.Any(candidate => candidate.Id == source.Id)).ToArray();
-        _nativeAioProvider.WarmProbe(candidates.FirstOrDefault(candidate => candidate.Id == sources.FirstOrDefault()?.Id));
-        return sources;
-    }
-
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
-        var requestTimer = System.Diagnostics.Stopwatch.StartNew();
+        if (MediarowPlugin.Instance?.Configuration is { Enabled: false })
+        {
+            await next();
+            return;
+        }
+
         var actionName = (context.ActionDescriptor as ControllerActionDescriptor)?.ActionName;
         var controllerName = (context.ActionDescriptor as ControllerActionDescriptor)?.ControllerName;
+
+        if (string.Equals(controllerName, "Items", StringComparison.OrdinalIgnoreCase) &&
+            actionName is "GetItems" or "GetItemsByUserIdLegacy")
+        {
+            if (await TryHandleGetItemsByIdsAsync(context, next))
+            {
+                return;
+            }
+        }
 
         // Check if this is an item lookup action on a relevant controller
         var isLookupAction = actionName != null &&
@@ -128,6 +122,7 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
             await next();
             return;
         }
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
 
         // Try to get the item ID from the action arguments
         if (!context.ActionArguments.TryGetValue("itemId", out var itemIdObj) || itemIdObj is not Guid itemId)
@@ -177,6 +172,16 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                 if (resolved == null)
                 {
                     context.Result = new ObjectResult(new { Error = "The title is waiting for the Jellyfin library scan. Retry shortly." }) { StatusCode = 409 };
+                    return;
+                }
+
+                var current = _guard.Resolve(context.HttpContext.User, session.UserId);
+                var currentUser = _userManager?.GetUserById(session.UserId);
+                if (!current.Succeeded ||
+                    !_guard.CanView(current.Context!, new BaseItemDto { Id = resolved.Id, Type = cachedItem.Type }) ||
+                    (_userManager != null && (currentUser == null || !resolved.IsVisibleStandalone(currentUser))))
+                {
+                    context.Result = new NotFoundResult();
                     return;
                 }
 
@@ -321,51 +326,34 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                             return;
                         }
 
-                        // Then add MediaSources from AIOStreams
-                        if (result.Result is ObjectResult objResult && objResult.Value is BaseItemDto dto)
+                        if (result.Result is ObjectResult { Value: BaseItemDto dto })
                         {
-                            var streamChoices = LoadStreamChoicesAsync(libraryItem);
-                            var budget = DetailsStreamBudget - requestTimer.Elapsed;
-                            if (budget < MinimumStreamWait)
-                            {
-                                budget = MinimumStreamWait;
-                            }
-
-                            if (await Task.WhenAny(streamChoices, Task.Delay(budget, context.HttpContext.RequestAborted)) != streamChoices)
-                            {
-                                // A cold AIOStreams lookup takes seconds; show the page now. Play asks PlaybackInfo,
-                                // which reuses this in-flight lookup, and the version list appears on the next open.
-                                dto.MediaSources = null;
-                                _ = streamChoices.ContinueWith(
-                                    task => _logger.LogDebug("[Mediarow] Background stream choices failed ({ErrorType})", task.Exception?.InnerException?.GetType().Name),
-                                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-                                _logger.LogInformation("[Mediarow] Returned {Name} before AIOStreams finished; stream choices load in the background", dto.Name);
-                                return;
-                            }
-
                             try
                             {
-                                dto.MediaSources = await streamChoices;
-                                _logger.LogInformation("[Mediarow] Added {Count} AIOStreams MediaSources to persisted item {Name}",
-                                    dto.MediaSources?.Length ?? 0, dto.Name);
+                                dto.MediaSources = _nativeAioProvider.GetDetailSources(libraryItem);
                             }
-                            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+                            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
                             {
-                                _logger.LogWarning("[Mediarow] Stream choices failed for {ItemId} ({ErrorType})", itemId, ex.GetType().Name);
-                                result.Result = new ObjectResult(new { Error = "AIOStreams could not load stream choices. Check addon settings or retry." }) { StatusCode = 502 };
+                                dto.MediaSources = null;
+                                _logger.LogDebug("[Mediarow] Stream choices unavailable for {ItemId} ({ErrorType})", itemId, ex.GetType().Name);
                             }
                         }
+
+                        var detailsPlayId = PlaybackTrace.ForRequest(context.HttpContext, itemId);
+                        PlaybackTrace.Remember(itemId, detailsPlayId);
+                        _logger.LogDebug("[Mediarow] Play {PlayId}: AIOStreams details for item {ItemId} ({Type}) in {Elapsed:F2} ms",
+                            detailsPlayId, itemId, libraryItem.GetType().Name, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
                         return;
                     }
                 }
 
                 // Handle anime multi-audio for Direct mode
-                if (libraryItem is Episode episode)
+                if (pluginConfig?.StreamProvider == StreamProvider.Direct && libraryItem is Episode episode)
                 {
                     var isPersistedAnime = IsPersistedAnimeEpisode(episode);
                     _logger.LogDebug("[Mediarow] ItemLookup: Episode check - IsPersistedAnime={IsAnime}", isPersistedAnime);
 
-                    if (isPersistedAnime && pluginConfig?.StreamProvider == StreamProvider.Direct)
+                    if (isPersistedAnime)
                     {
                         // Let Jellyfin handle the request first
                         var result = await next();
@@ -382,7 +370,15 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                 }
 
                 // Not a dynamic item, let Jellyfin handle it
-                await next();
+                await next().ConfigureAwait(false);
+                if (playbackConfig?.StreamProvider == StreamProvider.AIOStreams && libraryItem is Series persistedSeries)
+                {
+                    var seriesPlayId = PlaybackTrace.ForRequest(context.HttpContext, itemId);
+                    PlaybackTrace.Remember(itemId, seriesPlayId);
+                    _nativeAioProvider.PrefetchSeriesFirstEpisodeStreams(persistedSeries);
+                    _logger.LogDebug("[Mediarow] Play {PlayId}: AIOStreams details for item {ItemId} (Series) in {Elapsed:F2} ms",
+                        seriesPlayId, itemId, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                }
                 return;
             }
         }
@@ -405,8 +401,8 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         {
             foreach (var source in cachedItem.MediaSources)
             {
-                _logger.LogDebug("[Mediarow] Episode MediaSource: Id={Id}, Name={Name}, Path={Path}, SupportsDirectPlay={DirectPlay}",
-                    source.Id, source.Name, source.Path, source.SupportsDirectPlay);
+                _logger.LogDebug("[Mediarow] Episode MediaSource: Id={Id}, Name={Name}, SupportsDirectPlay={DirectPlay}",
+                    source.Id, source.Name, source.SupportsDirectPlay);
             }
         }
 
@@ -512,6 +508,198 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
 
         // Return our cached item directly
         context.Result = new OkObjectResult(cachedItem);
+    }
+
+    private async Task<bool> TryHandleGetItemsByIdsAsync(ActionExecutingContext context, ActionExecutionDelegate next)
+    {
+        if ((context.ActionArguments.TryGetValue("searchTerm", out var searchObj) && searchObj is string searchTerm && !string.IsNullOrWhiteSpace(searchTerm)) ||
+            (context.ActionArguments.TryGetValue("parentId", out var parentObj) && parentObj is Guid parentId && parentId != Guid.Empty))
+        {
+            return false;
+        }
+
+        if (!context.ActionArguments.TryGetValue("ids", out var idsObj) || idsObj == null)
+        {
+            return false;
+        }
+
+        Guid[] requestedIds = idsObj switch
+        {
+            Guid[] array => array,
+            IEnumerable<Guid> enumerable => enumerable.ToArray(),
+            _ => Array.Empty<Guid>()
+        };
+        if (requestedIds.Length == 0)
+        {
+            return false;
+        }
+
+        bool hasVirtual = false;
+        foreach (var id in requestedIds)
+        {
+            var candidate = _itemCache.GetItem(id);
+            if (candidate != null && SearchResultFactory.IsDynamicItem(candidate))
+            {
+                hasVirtual = true;
+                break;
+            }
+        }
+
+        if (!hasVirtual)
+        {
+            return false;
+        }
+
+        Guid requestedUserId = context.ActionArguments.TryGetValue("userId", out var userIdObj) && userIdObj is Guid extractedUserId
+            ? extractedUserId
+            : Guid.Empty;
+        UserAccessResult access = _guard.Resolve(context.HttpContext.User, requestedUserId);
+        if (!access.Succeeded)
+        {
+            return false;
+        }
+
+        UserSessionContext session = access.Context!;
+        var config = MediarowPlugin.Instance?.Configuration;
+        if (config?.StreamProvider == StreamProvider.AIOStreams && config.EnablePersistence)
+        {
+            var resolvedIds = new List<Guid>(requestedIds.Length);
+            var user = _userManager.GetUserById(session.UserId);
+            foreach (var id in requestedIds)
+            {
+                var cached = _itemCache.GetItem(id);
+                if (cached == null || !SearchResultFactory.IsDynamicItem(cached))
+                {
+                    resolvedIds.Add(id);
+                    continue;
+                }
+
+                if (!_guard.CanView(session, cached))
+                {
+                    continue;
+                }
+
+                if (cached.Type is not (BaseItemKind.Movie or BaseItemKind.Series))
+                {
+                    resolvedIds.Add(id);
+                    continue;
+                }
+
+                try
+                {
+                    if (cached.Type == BaseItemKind.Movie)
+                    {
+                        _nativeAioProvider.PrefetchMovieStreams(cached.ProviderIds?.GetValueOrDefault("Imdb"));
+                    }
+
+                    var resolved = await _playbackResolver.ResolveAsync(cached, context.HttpContext.RequestAborted);
+                    if (resolved == null)
+                    {
+                        context.Result = new ObjectResult(new { Error = "The title is waiting for the Jellyfin library scan. Retry shortly." }) { StatusCode = 409 };
+                        return true;
+                    }
+
+                    var current = _guard.Resolve(context.HttpContext.User, session.UserId);
+                    if (!current.Succeeded ||
+                        !_guard.CanView(current.Context!, new BaseItemDto { Id = resolved.Id, Type = cached.Type }) ||
+                        (_userManager != null && (user == null || !resolved.IsVisibleStandalone(user))))
+                    {
+                        continue;
+                    }
+
+                    resolvedIds.Add(resolved.Id);
+                }
+                catch (OperationCanceledException) when (context.HttpContext.RequestAborted.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException or HttpRequestException)
+                {
+                    _logger.LogWarning("[Mediarow] Cannot prepare batch lookup item {Id} ({ErrorType})", id, ex.GetType().Name);
+                    context.Result = new ObjectResult(new { Error = "The title could not be prepared. Check persistence, library folders, and metadata settings." }) { StatusCode = 502 };
+                    return true;
+                }
+            }
+
+            if (resolvedIds.Count == 0)
+            {
+                context.Result = new OkObjectResult(new QueryResult<BaseItemDto>
+                {
+                    Items = Array.Empty<BaseItemDto>(),
+                    TotalRecordCount = 0
+                });
+                return true;
+            }
+
+            context.ActionArguments["ids"] = resolvedIds.ToArray();
+            var executed = await next();
+            if (executed.Result is ObjectResult { Value: QueryResult<BaseItemDto> queryResult } && queryResult.Items != null)
+            {
+                foreach (var dto in queryResult.Items)
+                {
+                    var libraryItem = _libraryManager.GetItemById(dto.Id);
+                    if (libraryItem != null && _nativeAioProvider.IsMediarowItem(libraryItem))
+                    {
+                        try
+                        {
+                            dto.MediaSources = _nativeAioProvider.GetDetailSources(libraryItem);
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+                        {
+                            dto.MediaSources = null;
+                            _logger.LogDebug("[Mediarow] Stream choices unavailable for {ItemId} ({ErrorType})", dto.Id, ex.GetType().Name);
+                        }
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        // Non-AIOStreams or browse-only mode: return visible virtual DTOs merged with any real library items.
+        var nativeIds = new List<Guid>();
+        var virtualItems = new List<BaseItemDto>();
+        foreach (var id in requestedIds)
+        {
+            var cached = _itemCache.GetItem(id);
+            if (cached == null || !SearchResultFactory.IsDynamicItem(cached))
+            {
+                nativeIds.Add(id);
+                continue;
+            }
+
+            if (!_guard.CanView(session, cached))
+            {
+                continue;
+            }
+
+            var detached = VirtualItemProjection.WithoutUserData(cached);
+            if (detached.Type is BaseItemKind.Episode or BaseItemKind.Movie &&
+                config?.StreamProvider == StreamProvider.AIOStreams)
+            {
+                detached.MediaSources = [];
+            }
+
+            detached.UserData = _virtualResumeTracker?.GetUserData(session.UserId, id);
+            virtualItems.Add(detached);
+        }
+
+        if (nativeIds.Count == 0)
+        {
+            context.Result = new OkObjectResult(new QueryResult<BaseItemDto>(0, virtualItems.Count, virtualItems.ToArray()));
+            return true;
+        }
+
+        context.ActionArguments["ids"] = nativeIds.ToArray();
+        var nativeExecuted = await next();
+        if (nativeExecuted.Exception == null &&
+            nativeExecuted.Result is ObjectResult { Value: QueryResult<BaseItemDto> nativeResult })
+        {
+            var merged = (nativeResult.Items ?? Array.Empty<BaseItemDto>()).Concat(virtualItems).ToArray();
+            nativeExecuted.Result = new OkObjectResult(new QueryResult<BaseItemDto>(0, merged.Length, merged));
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -621,8 +809,12 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
             {
                 _logger.LogInformation("[Mediarow] Added {Count} new episodes for {Name}", newCount, series.Name);
 
-                // Trigger library scan to pick up new episodes
-                _persistenceService.TriggerLibraryScan();
+                // Prefer direct incremental episode import; fall back to full scan only when direct import cannot run.
+                var imported = await _persistenceService.ImportNewEpisodesAsync(seriesPath, _itemCache.GetEpisodesForSeries(series.Id));
+                if (imported == null)
+                {
+                    _persistenceService.TriggerLibraryScan();
+                }
             }
         }
         catch (Exception ex)
@@ -719,7 +911,7 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
             if (!string.IsNullOrEmpty(createdPath))
             {
                 _logger.LogInformation("[Mediarow] Created .strm for now-released movie: {Name}", movie.Name);
-                _persistenceService.TriggerLibraryScan();
+                await _persistenceService.AddToLibraryAsync(createdPath, BaseItemKind.Movie, movieDto);
             }
         }
         catch (Exception ex)
@@ -734,19 +926,19 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
     private bool IsPersistedAnimeEpisode(Episode episode)
     {
         var config = MediarowPlugin.Instance?.Configuration;
-        _logger.LogWarning("[Mediarow] IsPersistedAnimeEpisode: Config={HasConfig}, EnableAudioVersions={Enable}, AudioTracks={Tracks}",
+        _logger.LogDebug("[Mediarow] IsPersistedAnimeEpisode: Config={HasConfig}, EnableAudioVersions={Enable}, AudioTracks={Tracks}",
             config != null, config?.EnableAnimeAudioVersions, config?.AnimeAudioTracks ?? "null");
 
         if (config?.EnableAnimeAudioVersions != true || string.IsNullOrEmpty(config.AnimeAudioTracks))
         {
-            _logger.LogWarning("[Mediarow] IsPersistedAnimeEpisode: Config check failed, returning false");
+            _logger.LogDebug("[Mediarow] IsPersistedAnimeEpisode: Config check failed, returning false");
             return false;
         }
 
         // Check if it has a .strm file
         if (string.IsNullOrEmpty(episode.Path) || !episode.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase))
         {
-            _logger.LogWarning("[Mediarow] IsPersistedAnimeEpisode: Not a .strm file - Path={Path}", episode.Path ?? "null");
+            _logger.LogDebug("[Mediarow] IsPersistedAnimeEpisode: Not a .strm file - Path={Path}", episode.Path ?? "null");
             return false;
         }
 
@@ -755,14 +947,14 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         {
             if (!File.Exists(episode.Path))
             {
-                _logger.LogWarning("[Mediarow] IsPersistedAnimeEpisode: File does not exist - Path={Path}", episode.Path);
+                _logger.LogDebug("[Mediarow] IsPersistedAnimeEpisode: File does not exist - Path={Path}", episode.Path);
                 return false;
             }
 
             var strmContent = File.ReadAllText(episode.Path).Trim();
-            _logger.LogWarning("[Mediarow] IsPersistedAnimeEpisode: StrmContent={Content}", strmContent);
+            _logger.LogDebug("[Mediarow] IsPersistedAnimeEpisode: StrmContent={Content}", strmContent);
             var isAnime = StrmMarker.IsAnime(strmContent);
-            _logger.LogWarning("[Mediarow] IsPersistedAnimeEpisode: IsAnimeUrl={IsAnime}", isAnime);
+            _logger.LogDebug("[Mediarow] IsPersistedAnimeEpisode: IsAnimeUrl={IsAnime}", isAnime);
             return isAnime;
         }
         catch (Exception ex)
@@ -843,11 +1035,11 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
             var mediaSources = audioTracks.Select(track =>
             {
                 var streamUrl = template
-                    .Replace("{id}", anilistId, StringComparison.OrdinalIgnoreCase)
-                    .Replace("{anilist}", anilistId, StringComparison.OrdinalIgnoreCase)
-                    .Replace("{episode}", episodeNum, StringComparison.OrdinalIgnoreCase)
-                    .Replace("{absolute}", episodeNum, StringComparison.OrdinalIgnoreCase)
-                    .Replace("{audio}", track.ToLowerInvariant(), StringComparison.OrdinalIgnoreCase);
+                    .Replace("{id}", Uri.EscapeDataString(anilistId), StringComparison.OrdinalIgnoreCase)
+                    .Replace("{anilist}", Uri.EscapeDataString(anilistId), StringComparison.OrdinalIgnoreCase)
+                    .Replace("{episode}", Uri.EscapeDataString(episodeNum), StringComparison.OrdinalIgnoreCase)
+                    .Replace("{absolute}", Uri.EscapeDataString(episodeNum), StringComparison.OrdinalIgnoreCase)
+                    .Replace("{audio}", Uri.EscapeDataString(track.ToLowerInvariant()), StringComparison.OrdinalIgnoreCase);
 
                 // Generate a stable unique ID for this MediaSource
                 var input = $"persisted:{episode.Id:N}:{track.ToLowerInvariant()}";

@@ -34,8 +34,25 @@ public sealed class SeriesResumeResolver
     /// <summary>
     /// Returns, per series ID, the in-progress episode that should replace Jellyfin's Next Up suggestion.
     /// </summary>
-    public IReadOnlyDictionary<Guid, BaseItem> FindResumeEpisodes(User user)
+    public IReadOnlyDictionary<Guid, BaseItem> FindResumeEpisodes(User user) =>
+        FindResumeEpisodesCore(user, null);
+
+    /// <summary>
+    /// Scoped overload that checks only the series actually returned by Next Up, avoiding DB fan-out across unrelated shows.
+    /// </summary>
+    public IReadOnlyDictionary<Guid, BaseItem> FindResumeEpisodes(User user, IReadOnlyCollection<Guid> seriesIds)
     {
+        if (seriesIds == null || seriesIds.Count == 0)
+        {
+            return new Dictionary<Guid, BaseItem>();
+        }
+
+        return FindResumeEpisodesCore(user, seriesIds);
+    }
+
+    private IReadOnlyDictionary<Guid, BaseItem> FindResumeEpisodesCore(User user, IReadOnlyCollection<Guid>? seriesIds)
+    {
+        var allowedSeries = seriesIds == null ? null : new HashSet<Guid>(seriesIds);
         var query = new InternalItemsQuery(user)
         {
             IncludeItemTypes = [BaseItemKind.Episode],
@@ -43,13 +60,19 @@ public sealed class SeriesResumeResolver
             IsVirtualItem = false,
             IsResumable = true,
             OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)],
-            Limit = 200
+            Limit = allowedSeries == null ? 200 : Math.Min(200, Math.Max(allowedSeries.Count * 4, 20))
         };
+        if (allowedSeries != null)
+        {
+            query.AncestorIds = allowedSeries.ToArray();
+        }
 
         var result = new Dictionary<Guid, BaseItem>();
         foreach (var episode in _libraryManager.GetItemList(query).OfType<Episode>())
         {
-            if (episode.SeriesId != Guid.Empty && !result.ContainsKey(episode.SeriesId) &&
+            if (episode.SeriesId != Guid.Empty &&
+                (allowedSeries == null || allowedSeries.Contains(episode.SeriesId)) &&
+                !result.ContainsKey(episode.SeriesId) &&
                 IsNewerThanLastPlayed(user, episode.SeriesId, episode))
             {
                 result[episode.SeriesId] = episode;

@@ -1,3 +1,4 @@
+using Jellyfin.Plugin.Mediarow.Services;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
@@ -11,11 +12,19 @@ public class CacheCleanupTask : IScheduledTask
 {
     private readonly IMemoryCache _cache;
     private readonly ILogger<CacheCleanupTask> _logger;
+    private readonly SubtitleService? _subtitleService;
+    private readonly BoundedImageCache? _imageCache;
 
-    public CacheCleanupTask(IMemoryCache cache, ILogger<CacheCleanupTask> logger)
+    public CacheCleanupTask(
+        IMemoryCache cache,
+        ILogger<CacheCleanupTask> logger,
+        SubtitleService? subtitleService = null,
+        BoundedImageCache? imageCache = null)
     {
         _cache = cache;
         _logger = logger;
+        _subtitleService = subtitleService;
+        _imageCache = imageCache;
     }
 
     /// <inheritdoc />
@@ -56,6 +65,27 @@ public class CacheCleanupTask : IScheduledTask
                 _logger.LogDebug("Cache is not a MemoryCache instance, skipping compaction");
             }
 
+            if (_imageCache != null)
+            {
+                var imageKeys = _imageCache.CompactExpired();
+                _logger.LogDebug("Checked expiration of {Count} Mediarow cached image entries", imageKeys);
+            }
+
+            if (_subtitleService != null)
+            {
+                var prunedSubtitles = _subtitleService.PruneCache();
+                if (prunedSubtitles > 0)
+                {
+                    _logger.LogInformation("Pruned {Count} expired/excess cached subtitle files", prunedSubtitles);
+                }
+            }
+
+            var prunedSessions = LanguageTrackChangeConsumer.PruneStaleSessions();
+            if (prunedSessions > 0)
+            {
+                _logger.LogDebug("Pruned {Count} stale track-change session entries", prunedSessions);
+            }
+
             progress.Report(100);
             _logger.LogInformation("Mediarow cache cleanup task completed");
         }
@@ -71,16 +101,28 @@ public class CacheCleanupTask : IScheduledTask
         return Task.CompletedTask;
     }
 
-    private static bool IsMetadataKey(string key) =>
+    internal static bool IsMetadataKey(string key) =>
         key.StartsWith("mediarow-home:", StringComparison.Ordinal) ||
         key.StartsWith("mediarow-home-section:", StringComparison.Ordinal) ||
         key.StartsWith("mediarow-discovery:", StringComparison.Ordinal) ||
         key.StartsWith("mediarow-visibility:", StringComparison.Ordinal) ||
+        key.StartsWith("mediarow-skip:", StringComparison.Ordinal) ||
+        key.StartsWith("mediarow-marker:", StringComparison.Ordinal) ||
         key.StartsWith("dynamic_item:", StringComparison.Ordinal) ||
         key.StartsWith("dynamic_seasons:", StringComparison.Ordinal) ||
         key.StartsWith("dynamic_episodes:", StringComparison.Ordinal) ||
         key.StartsWith("dynamic_image:", StringComparison.Ordinal) ||
-        key.StartsWith("dynamic_backdrop:", StringComparison.Ordinal);
+        key.StartsWith("dynamic-image:", StringComparison.Ordinal) ||
+        key.StartsWith("dynamic_backdrop:", StringComparison.Ordinal) ||
+        key.StartsWith("dynamic_logo:", StringComparison.Ordinal) ||
+        key.StartsWith("dynamic_subtitles:", StringComparison.Ordinal) ||
+        key.StartsWith("mediasource_to_episode:", StringComparison.Ordinal) ||
+        key.StartsWith("hls_duration:", StringComparison.Ordinal) ||
+        key.StartsWith("opensubtitles:", StringComparison.Ordinal) ||
+        key.StartsWith("stremio:", StringComparison.Ordinal) ||
+        key.StartsWith("tmdb:", StringComparison.Ordinal) ||
+        key.StartsWith("tvdb:", StringComparison.Ordinal) ||
+        key.StartsWith("aiostreams:", StringComparison.Ordinal);
 
     /// <inheritdoc />
     public IEnumerable<TaskTriggerInfo> GetDefaultTriggers()

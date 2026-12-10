@@ -43,9 +43,9 @@ public partial class HlsProbeService : IHlsProbeService
 
         // Don't probe URLs that look like they might have one-time tokens
         // These patterns suggest dynamic/session-based URLs that shouldn't be probed
-        if (ContainsOneTimeTokenPatterns(hlsUrl))
+        if (LooksLikeOneTimeTokenUrl(hlsUrl))
         {
-            _logger.LogDebug("[HlsProbeService] Skipping probe for URL with potential one-time token: {Url}", hlsUrl);
+            _logger.LogDebug("[HlsProbeService] Skipping probe for {Host} with potential one-time token", HostOf(hlsUrl));
             return null;
         }
 
@@ -54,13 +54,13 @@ public partial class HlsProbeService : IHlsProbeService
         // Check cache first
         if (_cache.TryGetValue<long?>(cacheKey, out var cachedDuration))
         {
-            _logger.LogDebug("[HlsProbeService] Cache hit for HLS duration: {Url}", hlsUrl);
+            _logger.LogDebug("[HlsProbeService] Cache hit for HLS duration on {Host}", HostOf(hlsUrl));
             return cachedDuration;
         }
 
         try
         {
-            _logger.LogDebug("[HlsProbeService] Probing HLS playlist: {Url}", hlsUrl);
+            _logger.LogDebug("[HlsProbeService] Probing HLS playlist on {Host}", HostOf(hlsUrl));
 
             var duration = await ProbePlaylistAsync(hlsUrl, cancellationToken);
 
@@ -68,19 +68,19 @@ public partial class HlsProbeService : IHlsProbeService
             {
                 var ticks = (long)(duration.Value * TicksPerSecond);
                 _cache.Set(cacheKey, (long?)ticks, SuccessCacheDuration);
-                _logger.LogDebug("[HlsProbeService] Probed HLS duration: {Duration}s ({Ticks} ticks) for {Url}",
-                    duration.Value, ticks, hlsUrl);
+                _logger.LogDebug("[HlsProbeService] Probed HLS duration: {Duration}s ({Ticks} ticks) on {Host}",
+                    duration.Value, ticks, HostOf(hlsUrl));
                 return ticks;
             }
 
             // Cache null result with shorter duration
             _cache.Set(cacheKey, (long?)null, FailureCacheDuration);
-            _logger.LogDebug("[HlsProbeService] Could not determine HLS duration for {Url}", hlsUrl);
+            _logger.LogDebug("[HlsProbeService] Could not determine HLS duration on {Host}", HostOf(hlsUrl));
             return null;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "[HlsProbeService] Error probing HLS playlist: {Url}", hlsUrl);
+            _logger.LogWarning("[HlsProbeService] Error probing HLS playlist on {Host} ({ErrorType})", HostOf(hlsUrl), ex.GetType().Name);
             _cache.Set(cacheKey, (long?)null, FailureCacheDuration);
             return null;
         }
@@ -90,10 +90,15 @@ public partial class HlsProbeService : IHlsProbeService
     /// Check if URL contains patterns that suggest one-time or session-based tokens.
     /// We should not probe these as it may invalidate the URL for actual playback.
     /// </summary>
-    private static bool ContainsOneTimeTokenPatterns(string url)
+    internal static bool LooksLikeOneTimeTokenUrl(string? url)
     {
+        if (string.IsNullOrEmpty(url))
+        {
+            return false;
+        }
+
         // Common patterns for one-time tokens or session URLs
-        // These are often found in debrid services, CDNs with signed URLs, etc.
+        // These are often found in CDNs or stream hosts with signed URLs, etc.
         var suspiciousPatterns = new[]
         {
             "token=",
@@ -123,40 +128,52 @@ public partial class HlsProbeService : IHlsProbeService
 
     private async Task<double?> ProbePlaylistAsync(string url, CancellationToken cancellationToken)
     {
-        var client = _httpClientFactory.CreateClient();
-        client.Timeout = TimeSpan.FromSeconds(10);
+        if (!OutboundHttpSecurity.TryValidateUri(url, out var initialUri))
+        {
+            _logger.LogDebug("[HlsProbeService] Rejected invalid or blocked playlist URL on {Host}", HostOf(url));
+            return null;
+        }
+
+        using var client = _httpClientFactory.CreateClient(OutboundHttpSecurity.ProbeClientName);
+        client.Timeout = Timeout.InfiniteTimeSpan;
 
         // Use a HEAD request first to check content type without consuming the URL
         try
         {
-            using var headRequest = new HttpRequestMessage(HttpMethod.Head, url);
-            using var headResponse = await client.SendAsync(headRequest, cancellationToken);
+            var (headResponse, _) = await OutboundHttpSecurity.SendWithValidatedRedirectsAsync(
+                client,
+                initialUri,
+                (uri, _) => new HttpRequestMessage(HttpMethod.Head, uri),
+                TimeSpan.FromSeconds(10),
+                cancellationToken).ConfigureAwait(false);
 
-            if (!headResponse.IsSuccessStatusCode)
+            using (headResponse)
             {
-                _logger.LogDebug("[HlsProbeService] HEAD request failed with {StatusCode} for {Url}",
-                    headResponse.StatusCode, url);
-                return null;
-            }
+                if (!headResponse.IsSuccessStatusCode)
+                {
+                    _logger.LogDebug("[HlsProbeService] HEAD request failed with {StatusCode} on {Host}",
+                        (int)headResponse.StatusCode, HostOf(url));
+                    return null;
+                }
 
-            // Check content type - should be application/vnd.apple.mpegurl or similar
-            var contentType = headResponse.Content.Headers.ContentType?.MediaType ?? "";
-            if (!IsHlsContentType(contentType) && !url.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
-            {
-                _logger.LogDebug("[HlsProbeService] Content-Type '{ContentType}' doesn't look like HLS for {Url}",
-                    contentType, url);
-                return null;
+                // Check content type - should be application/vnd.apple.mpegurl or similar
+                var contentType = headResponse.Content.Headers.ContentType?.MediaType ?? "";
+                if (!IsHlsContentType(contentType) && !initialUri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.LogDebug("[HlsProbeService] Content-Type '{ContentType}' doesn't look like HLS on {Host}",
+                        contentType, HostOf(url));
+                    return null;
+                }
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _logger.LogDebug(ex, "[HlsProbeService] HEAD request failed for {Url}, trying GET", url);
+            _logger.LogDebug("[HlsProbeService] HEAD request failed on {Host} ({ErrorType}), trying GET", HostOf(url), ex.GetType().Name);
             // Continue with GET request - some servers don't support HEAD
         }
 
-        // Now fetch the actual content
-        var content = await client.GetStringAsync(url, cancellationToken);
-
+        // Now fetch the actual content via validated redirects and bounded byte read
+        var (content, effectiveUri) = await FetchBoundedPlaylistAsync(client, initialUri, cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrEmpty(content))
         {
             return null;
@@ -165,7 +182,7 @@ public partial class HlsProbeService : IHlsProbeService
         // Validate this is actually an HLS playlist
         if (!IsValidHlsPlaylist(content))
         {
-            _logger.LogDebug("[HlsProbeService] Content does not appear to be a valid HLS playlist for {Url}", url);
+            _logger.LogDebug("[HlsProbeService] Content does not appear to be a valid HLS playlist on {Host}", HostOf(url));
             return null;
         }
 
@@ -173,16 +190,17 @@ public partial class HlsProbeService : IHlsProbeService
         if (IsMasterPlaylist(content))
         {
             _logger.LogDebug("[HlsProbeService] Detected master playlist, fetching variant");
-            var variantUrl = ExtractFirstVariantUrl(content, url);
+            var variantUri = ExtractFirstVariantUri(content, effectiveUri);
 
-            if (string.IsNullOrEmpty(variantUrl))
+            if (variantUri == null || !OutboundHttpSecurity.TryValidateUri(variantUri, out var validatedVariant))
             {
-                _logger.LogDebug("[HlsProbeService] No variant URL found in master playlist");
+                _logger.LogDebug("[HlsProbeService] No valid variant URL found in master playlist");
                 return null;
             }
 
-            // Fetch the variant playlist
-            content = await client.GetStringAsync(variantUrl, cancellationToken);
+            // Fetch the variant playlist with validated redirects and bounded read
+            var (variantContent, _) = await FetchBoundedPlaylistAsync(client, validatedVariant, cancellationToken).ConfigureAwait(false);
+            content = variantContent;
 
             if (string.IsNullOrEmpty(content) || !IsValidHlsPlaylist(content))
             {
@@ -193,6 +211,37 @@ public partial class HlsProbeService : IHlsProbeService
         // Parse the media playlist for duration
         return ParseMediaPlaylistDuration(content);
     }
+
+    private static async Task<(string? Content, Uri EffectiveUri)> FetchBoundedPlaylistAsync(
+        HttpClient client,
+        Uri uri,
+        CancellationToken cancellationToken)
+    {
+        var (response, effectiveUri) = await OutboundHttpSecurity.SendWithValidatedRedirectsAsync(
+            client,
+            uri,
+            (target, _) => new HttpRequestMessage(HttpMethod.Get, target),
+            OutboundHttpSecurity.ManifestReadTimeout,
+            cancellationToken).ConfigureAwait(false);
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode)
+            {
+                return (null, effectiveUri);
+            }
+
+            var text = await OutboundHttpSecurity.ReadBoundedStringAsync(
+                response.Content,
+                OutboundHttpSecurity.MaxManifestBytes,
+                OutboundHttpSecurity.ManifestReadTimeout,
+                cancellationToken).ConfigureAwait(false);
+            return (text, effectiveUri);
+        }
+    }
+
+    private static string HostOf(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host : "unknown-host";
 
     /// <summary>
     /// Check if the content type indicates an HLS playlist.
@@ -226,7 +275,7 @@ public partial class HlsProbeService : IHlsProbeService
         return content.Contains("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? ExtractFirstVariantUrl(string masterPlaylist, string baseUrl)
+    private static Uri? ExtractFirstVariantUri(string masterPlaylist, Uri baseUri)
     {
         var lines = masterPlaylist.Split('\n', StringSplitOptions.RemoveEmptyEntries);
 
@@ -241,7 +290,10 @@ public partial class HlsProbeService : IHlsProbeService
                     continue;
                 }
 
-                return ResolveUrl(baseUrl, variantPath);
+                if (Uri.TryCreate(baseUri, variantPath, out var resolved))
+                {
+                    return resolved;
+                }
             }
         }
 
@@ -276,42 +328,6 @@ public partial class HlsProbeService : IHlsProbeService
 
         _logger.LogDebug("[HlsProbeService] No EXTINF segments found in playlist");
         return null;
-    }
-
-    private static string ResolveUrl(string baseUrl, string relativePath)
-    {
-        // If it's already an absolute URL, return as-is
-        if (relativePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-            relativePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-        {
-            return relativePath;
-        }
-
-        try
-        {
-            var baseUri = new Uri(baseUrl);
-
-            // If relative path starts with /, it's relative to the host
-            if (relativePath.StartsWith('/'))
-            {
-                return new Uri(baseUri, relativePath).ToString();
-            }
-
-            // Otherwise, it's relative to the current path
-            var basePath = baseUrl.LastIndexOf('/');
-            if (basePath > 0)
-            {
-                var baseDir = baseUrl[..(basePath + 1)];
-                return baseDir + relativePath;
-            }
-
-            return new Uri(baseUri, relativePath).ToString();
-        }
-        catch
-        {
-            // Fallback: just append
-            return baseUrl.TrimEnd('/') + "/" + relativePath.TrimStart('/');
-        }
     }
 
     // Regex to match #EXTINF:duration, lines

@@ -85,6 +85,10 @@
         return null;
     }
 
+    function escapeAttrSelector(value) {
+        return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    }
+
     function getApiClient() {
         return window.ApiClient || window.apiClient;
     }
@@ -93,22 +97,118 @@
         return apiClient.getCurrentUserId ? apiClient.getCurrentUserId() : null;
     }
 
+    var activePerfTrace = null;
+
+    function isPerfTracingEnabled() {
+        try {
+            return typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem('mediarowPerf') === '1';
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function nextPlayId() {
+        return (Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-6)).replace(/[^a-z0-9]/gi, '').slice(0, 12);
+    }
+
+    function perfMark(name) {
+        try {
+            if (typeof performance !== 'undefined' && typeof performance.mark === 'function') {
+                performance.mark(name);
+            }
+        } catch (_) {}
+    }
+
+    function perfMeasure(name, startMark, endMark) {
+        try {
+            if (typeof performance !== 'undefined' && typeof performance.measure === 'function') {
+                performance.measure(name, startMark, endMark);
+            }
+        } catch (_) {}
+    }
+
+    function startPerfTrace(itemId) {
+        if (!isPerfTracingEnabled()) {
+            activePerfTrace = null;
+            return null;
+        }
+        var now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        activePerfTrace = {
+            playId: nextPlayId(),
+            itemId: itemId,
+            clickAt: now,
+            resolvedAt: null,
+            resolvedId: null
+        };
+        perfMark('mr:click');
+        return activePerfTrace.playId;
+    }
+
+    function markPerfResolved(resolvedId) {
+        if (!activePerfTrace) return;
+        activePerfTrace.resolvedAt = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        activePerfTrace.resolvedId = resolvedId;
+        perfMark('mr:resolved');
+        perfMeasure('mr:click->resolve', 'mr:click', 'mr:resolved');
+    }
+
+    function recordFirstFrame(target) {
+        if (!activePerfTrace || !target || target.tagName !== 'VIDEO') return;
+        var trace = activePerfTrace;
+        activePerfTrace = null;
+        var now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        perfMark('mr:firstframe');
+        perfMeasure('mr:click->firstframe', 'mr:click', 'mr:firstframe');
+        if (trace.resolvedAt !== null) {
+            perfMeasure('mr:resolve->firstframe', 'mr:resolved', 'mr:firstframe');
+        }
+        try {
+            console.info('[Mediarow perf]', {
+                playId: trace.playId,
+                itemId: trace.itemId,
+                resolvedId: trace.resolvedId,
+                clickToResolveMs: trace.resolvedAt !== null ? Math.round((trace.resolvedAt - trace.clickAt) * 10) / 10 : null,
+                resolveToFirstFrameMs: trace.resolvedAt !== null ? Math.round((now - trace.resolvedAt) * 10) / 10 : null,
+                clickToFirstFrameMs: Math.round((now - trace.clickAt) * 10) / 10
+            });
+        } catch (_) {}
+    }
+
+    try {
+        if (typeof document !== 'undefined' && document.addEventListener) {
+            document.addEventListener('playing', function (event) {
+                recordFirstFrame(event && event.target);
+            }, true);
+        }
+    } catch (_) {}
+
     // JSON request through Jellyfin's ApiClient (adds auth headers); plain fetch for clients without ajax().
     // A 204 / empty body resolves to null.
-    function sendJson(apiClient, method, url, body) {
+    function sendJson(apiClient, method, url, body, extraHeaders) {
         var payload = JSON.stringify(body === undefined ? {} : body);
         var expectsBody = method !== 'DELETE';
         if (apiClient.ajax) {
-            return apiClient.ajax({
+            var ajaxOptions = {
                 url: url,
                 type: method,
                 data: payload,
                 contentType: 'application/json; charset=utf-8',
                 dataType: expectsBody ? 'json' : undefined
-            });
+            };
+            if (extraHeaders) {
+                ajaxOptions.headers = extraHeaders;
+            }
+            return apiClient.ajax(ajaxOptions);
         }
 
         var headers = { 'Content-Type': 'application/json' };
+        if (extraHeaders) {
+            for (var key in extraHeaders) {
+                if (Object.prototype.hasOwnProperty.call(extraHeaders, key)) {
+                    headers[key] = extraHeaders[key];
+                }
+            }
+        }
         var accessToken = typeof apiClient.accessToken === 'function'
             ? apiClient.accessToken()
             : apiClient._accessToken || apiClient.accessToken;
@@ -134,8 +234,9 @@
         });
     }
 
-    function resolvePlaybackItem(apiClient, itemId) {
-        return sendJson(apiClient, 'POST', apiClient.getUrl('Mediarow/Playback/Resolve/' + encodeURIComponent(itemId)));
+    function resolvePlaybackItem(apiClient, itemId, playId) {
+        var extraHeaders = playId ? { 'X-Mediarow-Play-Id': playId } : null;
+        return sendJson(apiClient, 'POST', apiClient.getUrl('Mediarow/Playback/Resolve/' + encodeURIComponent(itemId)), undefined, extraHeaders);
     }
 
     function openResolvedDetails(event, apiClient, item) {
@@ -147,7 +248,7 @@
 
         card.dataset.mediarowResolving = 'true';
         card.setAttribute('aria-busy', 'true');
-        var root = findAncestor(card, 'mediarowHomeRows');
+        var root = findAncestor(card, 'mediarowSeeAllPanel') || findAncestor(card, 'mediarowHomeRows');
         var previousError = root && root.querySelector('.mediarowPlaybackError');
         if (previousError) {
             previousError.remove();
@@ -158,47 +259,79 @@
             card.removeAttribute('aria-busy');
         }
 
-        return Promise.resolve(resolvePlaybackItem(apiClient, item.Id)).then(function (result) {
+        var playId = typeof startPerfTrace === 'function' ? startPerfTrace(item.Id) : null;
+
+        return Promise.resolve().then(function () {
+            return resolvePlaybackItem(apiClient, item.Id, playId);
+        }).then(function (result) {
             finish();
-            var resolvedId = result.ItemId || result.itemId;
+            var resolvedId = result && (result.ItemId || result.itemId);
             if (resolvedId) {
+                if (typeof markPerfResolved === 'function') {
+                    markPerfResolved(resolvedId);
+                }
                 navigateToDetails(apiClient, resolvedId);
                 return;
             }
-            showPlaybackError(card, result.Message || result.message || 'The title is waiting for a library scan. Try again shortly.');
+            showPlaybackError(root, (result && (result.Message || result.message)) || 'The title is waiting for a library scan. Try again shortly.');
         }, function (error) {
-            finish();
             console.warn('Mediarow playback resolve failed', error);
             var message = 'This title could not be opened for playback. Check persistence, library folders and addon settings.';
-            var details = error && error.responseJSON;
-            if (!details && error && error.responseText) {
-                try {
-                    details = JSON.parse(error.responseText);
-                } catch (parseError) {
-                    console.warn('Mediarow playback error response was not JSON', parseError);
-                }
-            }
-            if (details && typeof details.Error === 'string') {
-                message = details.Error;
-            } else if (error && error.status === 401) {
+            var response = error && (error.response || error);
+            if (response && response.status === 401) {
                 message = 'Your Jellyfin session has expired. Sign in again and retry.';
-            } else if (error && error.status === 403) {
+            } else if (response && response.status === 403) {
                 message = 'Jellyfin denied this playback request. Check this user\'s permissions.';
-            } else if (error && error.status === 404) {
+            } else if (response && response.status === 404) {
                 message = 'This catalog title or playback endpoint is unavailable. Refresh Home and check that Mediarow is installed and enabled.';
+            } else if (response && response.status === 503) {
+                message = 'The stream provider is temporarily unavailable. Retry shortly.';
+            } else if (response && response.status === 504) {
+                message = 'The stream lookup timed out. Try again in a moment.';
             }
-            showPlaybackError(card, message);
+            return readPlaybackError(response).then(function (serverMessage) {
+                finish();
+                showPlaybackError(root, serverMessage || message);
+            });
         });
     }
 
-    function showPlaybackError(card, message) {
-        var root = findAncestor(card, 'mediarowHomeRows');
+    function readPlaybackError(response) {
+        return Promise.resolve().then(function () {
+            if (!response) return null;
+            if (typeof response.text === 'function') return response.text();
+            return response.responseJSON || response.responseText || response.data;
+        }).then(function (body) {
+            if (typeof body === 'string') {
+                var text = body.trim();
+                try {
+                    body = JSON.parse(text);
+                } catch (_) {
+                    return text.charAt(0) === '<' ? null : text;
+                }
+            }
+            var message = typeof body === 'string' ? body : body && (body.Error || body.error || body.Message || body.message || body.detail || body.title);
+            return typeof message === 'string' ? message.trim() : null;
+        }, function () {
+            return null;
+        });
+    }
+
+    function showPlaybackError(root, message) {
         if (!root) return;
-        var alert = document.createElement('p');
-        alert.className = 'mediarowPlaybackError';
-        alert.setAttribute('role', 'alert');
+        var alert = root.querySelector('.mediarowPlaybackError');
+        if (!alert) {
+            alert = document.createElement('p');
+            alert.className = 'mediarowPlaybackError';
+            alert.setAttribute('role', 'alert');
+            var header = root.querySelector('.mediarowSeeAllHeader');
+            if (header) {
+                header.appendChild(alert);
+            } else {
+                root.insertBefore(alert, root.firstChild);
+            }
+        }
         alert.textContent = message;
-        root.insertBefore(alert, root.firstChild);
     }
 
     function navigateToDetails(apiClient, itemId) {
@@ -220,7 +353,14 @@
         image.setAttribute('loading', 'lazy');
         image.alt = item.Name || '';
         image.draggable = false;
-        image.src = apiClient.getUrl('Mediarow/Items/' + item.Id + '/Images/Primary');
+        var imageUrl = 'Mediarow/Items/' + encodeURIComponent(item.Id) + '/Images/Primary';
+        var imageToken = typeof apiClient.accessToken === 'function'
+            ? apiClient.accessToken()
+            : apiClient._accessToken || apiClient.accessToken;
+        if (imageToken) {
+            imageUrl += '?api_key=' + encodeURIComponent(imageToken);
+        }
+        image.src = apiClient.getUrl(imageUrl);
         card.appendChild(image);
 
         if (dismissible) {
@@ -261,8 +401,9 @@
     // Removes a title from every rendered row and See all grid at once. Rows are rebuilt from their
     // remaining items so the carousel clones and keyboard order stay consistent.
     function removeTitleEverywhere(apiClient, itemId) {
+        var safeId = escapeAttrSelector(itemId);
         Array.prototype.slice.call(document.querySelectorAll('.mediarowHomeRow')).forEach(function (row) {
-            if (!row.mediarowSection || !row.querySelector('[data-mediarow-item="' + itemId + '"]')) {
+            if (!row.mediarowSection || !row.querySelector('[data-mediarow-item="' + safeId + '"]')) {
                 return;
             }
             var remaining = (row.mediarowItems || []).filter(function (item) { return item.Id !== itemId; });
@@ -273,7 +414,7 @@
                 row.parentNode.removeChild(row);
             }
         });
-        Array.prototype.slice.call(document.querySelectorAll('.mediarowSeeAllCard[data-mediarow-item="' + itemId + '"]')).forEach(function (card) {
+        Array.prototype.slice.call(document.querySelectorAll('.mediarowSeeAllCard[data-mediarow-item="' + safeId + '"]')).forEach(function (card) {
             card.parentNode.removeChild(card);
         });
     }
@@ -807,7 +948,7 @@
                         var targetIndex = index + spec[2];
                         var edge = targetIndex === 0 || targetIndex === state.sections.length - 1;
                         // Keep focus on the moved row; at an edge the pressed arrow is disabled, so use the other one.
-                        render('[data-section="' + section.id + '"] [data-move="' + (edge ? (spec[0] === 'up' ? 'down' : 'up') : spec[0]) + '"]');
+                        render('[data-section="' + escapeAttrSelector(section.id) + '"] [data-move="' + (edge ? (spec[0] === 'up' ? 'down' : 'up') : spec[0]) + '"]');
                     });
                     item.appendChild(button);
                 });
@@ -1262,4 +1403,154 @@
         loadRows();
     });
     setTimeout(loadRows, 500);
+
+    function findActionTarget(element) {
+        while (element && element.getAttribute) {
+            var action = element.getAttribute('data-action');
+            if (action === 'play' || action === 'resume') {
+                return element;
+            }
+            element = element.parentNode;
+        }
+        return null;
+    }
+
+    function hideStuckLoadingSpinner() {
+        try {
+            if (window.loading && typeof window.loading.hide === 'function') {
+                window.loading.hide();
+            }
+        } catch (error) {
+            console.debug('Mediarow: loading.hide failed', error);
+        }
+
+        if (!document || !document.querySelectorAll) {
+            return;
+        }
+        Array.prototype.slice.call(document.querySelectorAll('.docspinner')).forEach(function (spinner) {
+            if (spinner.classList) {
+                spinner.classList.remove('mdl-spinner--active');
+                spinner.classList.remove('is-active');
+                spinner.classList.add('hide');
+            }
+        });
+    }
+
+    function isSpinnerVisible() {
+        if (!document || !document.querySelector) {
+            return false;
+        }
+        return !!document.querySelector('.docspinner.mdl-spinner--active, .docspinner.is-active, .docspinner:not(.hide)');
+    }
+
+    function getPrePlayFallbackMessage(response, reason) {
+        var status = response && response.status;
+        if (status === 409) {
+            return 'The title is waiting for the Jellyfin library scan. Try again shortly.';
+        }
+        if (status === 502) {
+            return 'The server could not prepare this title. Try again or check Mediarow\u2019s settings.';
+        }
+        if (status === 503) {
+            return 'The stream provider is temporarily unavailable. Retry shortly.';
+        }
+        if (status === 504) {
+            return 'The stream lookup timed out. Try again in a moment.';
+        }
+        if (status === 404) {
+            return 'This title is unavailable. Refresh the list and try again.';
+        }
+        if (reason && typeof reason.message === 'string' && /No playable items/i.test(reason.message)) {
+            return 'Jellyfin could not prepare playback. Try playing the title again.';
+        }
+        return 'Jellyfin could not prepare playback. Try playing the title again.';
+    }
+
+    function isPrePlayFailure(reason) {
+        if (!reason) {
+            return false;
+        }
+        var response = reason.response || reason;
+        var status = response && response.status;
+        if (status === 404 || status === 409 || status === 502 || status === 503 || status === 504) {
+            return true;
+        }
+        return typeof reason.message === 'string' &&
+            /No playable items were returned|item or serverId cannot be null/i.test(reason.message);
+    }
+
+    // Stock Jellyfin Web opens a fullscreen loading spinner before poster-card playback preparation and
+    // leaves it stuck if the lookup rejects (404/409/502) or translates to no playable items.
+    function watchNativePosterPlayErrors() {
+        var lastPosterPlayAt = 0;
+
+        function handleFailure(reason, event) {
+            if (!isPrePlayFailure(reason)) {
+                return;
+            }
+            var recentPlay = lastPosterPlayAt && (Date.now() - lastPosterPlayAt) <= 60000;
+            if (!recentPlay && !isSpinnerVisible()) {
+                return;
+            }
+            lastPosterPlayAt = 0;
+            if (event && typeof event.preventDefault === 'function') {
+                event.preventDefault();
+            }
+            hideStuckLoadingSpinner();
+            var response = reason && (reason.response || reason);
+            var fallback = getPrePlayFallbackMessage(response, reason);
+            readPlaybackError(response).then(function (serverMessage) {
+                showToast(serverMessage || fallback);
+            });
+        }
+
+        if (document && document.addEventListener) {
+            document.addEventListener('click', function (event) {
+                if (findActionTarget(event.target)) {
+                    lastPosterPlayAt = Date.now();
+                }
+            }, true);
+        }
+
+        if (window && window.addEventListener) {
+            window.addEventListener('unhandledrejection', function (event) {
+                handleFailure(event && event.reason, event);
+            });
+        }
+
+        if (window && window.playbackManager && typeof window.playbackManager.play === 'function' &&
+            !window.playbackManager._mediarowWrapped) {
+            var originalPlay = window.playbackManager.play;
+            window.playbackManager._mediarowWrapped = true;
+            window.playbackManager.play = function (options) {
+                lastPosterPlayAt = Date.now();
+                var result;
+                try {
+                    result = originalPlay.apply(this, arguments);
+                } catch (error) {
+                    if (!options || options.fullscreen !== false) {
+                        handleFailure(error, null);
+                    }
+                    throw error;
+                }
+                if (result && typeof result.then === 'function') {
+                    return result.then(function (value) {
+                        return value;
+                    }, function (error) {
+                        if (!options || options.fullscreen !== false) {
+                            handleFailure(error, null);
+                        }
+                        throw error;
+                    });
+                }
+                return result;
+            };
+        }
+    }
+
+    try {
+        watchNativePosterPlayErrors();
+    } catch (error) {
+        console.debug('Mediarow: poster play error guard unavailable', error);
+    }
 }());

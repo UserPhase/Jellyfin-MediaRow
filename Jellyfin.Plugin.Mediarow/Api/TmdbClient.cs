@@ -20,6 +20,8 @@ public class TmdbClient : ITmdbClient
     // Cache key prefixes
     private const string SearchCachePrefix = "tmdb:search:";
     private const string MovieCachePrefix = "tmdb:movie:";
+    private const string SeriesExternalCachePrefix = "tmdb:series_ext:";
+    private const int MaxConcurrentSeasonFetches = 6;
 
     public TmdbClient(IHttpClientFactory httpClientFactory, IMemoryCache cache, ILogger<TmdbClient> logger)
     {
@@ -45,7 +47,7 @@ public class TmdbClient : ITmdbClient
 
     private string AppendApiKey(string url)
     {
-        var apiKey = GetApiKey();
+        var apiKey = Uri.EscapeDataString(GetApiKey().Trim());
         var separator = url.Contains('?') ? '&' : '?';
         return $"{url}{separator}api_key={apiKey}";
     }
@@ -103,7 +105,7 @@ public class TmdbClient : ITmdbClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error searching TMDB for: {Query}", query);
+            _logger.LogError("Error searching TMDB for: {Query} ({ErrorType})", query, ex.GetType().Name);
             return Array.Empty<TmdbMovieResult>();
         }
     }
@@ -154,26 +156,33 @@ public class TmdbClient : ITmdbClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error fetching TMDB movie: {MovieId}", movieId);
+            _logger.LogError("Error fetching TMDB movie: {MovieId} ({ErrorType})", movieId, ex.GetType().Name);
             return null;
         }
     }
 
     public async Task<TmdbSeriesDetails?> GetSeriesByExternalIdAsync(string externalId, CancellationToken cancellationToken = default)
     {
-        if (!IsConfigured)
+        if (!IsConfigured || string.IsNullOrWhiteSpace(externalId))
         {
             return null;
+        }
+
+        var language = GetLanguageCode();
+        var cacheKey = $"{SeriesExternalCachePrefix}{externalId}:{language ?? "default"}";
+        if (_cache.TryGetValue<TmdbSeriesDetails>(cacheKey, out var cachedSeries) && cachedSeries != null)
+        {
+            _logger.LogDebug("TMDB series cache hit for external ID: {ExternalId}", externalId);
+            return cachedSeries;
         }
 
         try
         {
             var client = CreateClient();
-            var language = GetLanguageCode();
             var languageParam = !string.IsNullOrEmpty(language) ? $"&language={language}" : "";
             
             // 1. Find the series ID using the external ID (IMDB)
-            var findUrl = AppendApiKey($"{BaseUrl}/find/{externalId}?external_source=imdb_id{languageParam}");
+            var findUrl = AppendApiKey($"{BaseUrl}/find/{Uri.EscapeDataString(externalId)}?external_source=imdb_id{languageParam}");
             _logger.LogDebug("Finding TMDB series by external ID: {ExternalId}", externalId);
 
             var findResponse = await client.GetAsync(findUrl, cancellationToken);
@@ -192,11 +201,7 @@ public class TmdbClient : ITmdbClient
                 return null;
             }
 
-            // 2. Fetch full series details
-            // Note: We need to fetch all seasons to get episodes. TMDB doesn't return episodes in the main series detail call.
-            // We have to iterate seasons and fetch them individually, OR use append_to_response if we know the season numbers?
-            // append_to_response is limited.
-            // For now, let's get the series details, which gives us the season list.
+            // 2. Fetch full series details to get the season list.
             var detailsUrl = AppendApiKey($"{BaseUrl}/tv/{series.Id}?{languageParam}");
             var detailsResponse = await client.GetAsync(detailsUrl, cancellationToken);
             
@@ -208,29 +213,40 @@ public class TmdbClient : ITmdbClient
             var fullDetails = await detailsResponse.Content.ReadFromJsonAsync<TmdbSeriesDetails>(cancellationToken);
             if (fullDetails == null) return null;
 
-            // 3. Fetch episodes for ALL seasons (Parallel)
-            // We need this to map episodes correctly
+            // 3. Fetch episodes for regular seasons (SeasonNumber > 0) with bounded concurrency.
             if (fullDetails.Seasons != null)
             {
-                var seasonTasks = fullDetails.Seasons.Select(async season =>
-                {
-                    var seasonUrl = AppendApiKey($"{BaseUrl}/tv/{series.Id}/season/{season.SeasonNumber}?{languageParam}");
-                    var seasonResp = await client.GetAsync(seasonUrl, cancellationToken);
-                    if (seasonResp.IsSuccessStatusCode)
+                using var gate = new SemaphoreSlim(MaxConcurrentSeasonFetches, MaxConcurrentSeasonFetches);
+                var seasonTasks = fullDetails.Seasons
+                    .Where(season => season.SeasonNumber > 0)
+                    .Select(async season =>
                     {
-                        var seasonData = await seasonResp.Content.ReadFromJsonAsync<TmdbSeasonData>(cancellationToken);
-                        season.Episodes = seasonData?.Episodes;
-                    }
-                });
+                        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            var seasonUrl = AppendApiKey($"{BaseUrl}/tv/{series.Id}/season/{season.SeasonNumber}?{languageParam}");
+                            var seasonResp = await client.GetAsync(seasonUrl, cancellationToken).ConfigureAwait(false);
+                            if (seasonResp.IsSuccessStatusCode)
+                            {
+                                var seasonData = await seasonResp.Content.ReadFromJsonAsync<TmdbSeasonData>(cancellationToken).ConfigureAwait(false);
+                                season.Episodes = seasonData?.Episodes;
+                            }
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    });
 
-                await Task.WhenAll(seasonTasks);
+                await Task.WhenAll(seasonTasks).ConfigureAwait(false);
             }
 
+            _cache.Set(cacheKey, fullDetails, CacheDuration);
             return fullDetails;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error fetching TMDB series by external ID: {ExternalId}", externalId);
+            _logger.LogError("Error fetching TMDB series by external ID: {ExternalId} ({ErrorType})", externalId, ex.GetType().Name);
             return null;
         }
     }
@@ -260,7 +276,7 @@ public class TmdbClient : ITmdbClient
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Error fetching TMDB season {SeasonNumber} for series {SeriesId}", seasonNumber, seriesId);
+            _logger.LogWarning("Error fetching TMDB season {SeasonNumber} for series {SeriesId} ({ErrorType})", seasonNumber, seriesId, ex.GetType().Name);
         }
 
         return null;
@@ -303,7 +319,7 @@ public class TmdbClient : ITmdbClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error fetching TMDB configuration");
+            _logger.LogError("Error fetching TMDB configuration ({ErrorType})", ex.GetType().Name);
             return DefaultImageBaseUrl;
         }
         finally

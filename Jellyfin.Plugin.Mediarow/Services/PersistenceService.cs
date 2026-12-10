@@ -27,9 +27,16 @@ public class PersistenceService
     private readonly IFileSystem? _fileSystem;
     private readonly TemporaryItemActivity? _temporaryActivity;
 
-    // Invalid filesystem characters
-    private static readonly Regex InvalidCharsRegex = new(@"[<>:""/\\|?*]", RegexOptions.Compiled);
+    // Invalid filesystem characters and ASCII control characters (0x00-0x1F)
+    private static readonly Regex InvalidCharsRegex = new(@"[\x00-\x1f<>:""/\\|?*]", RegexOptions.Compiled);
+    private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
+    private static readonly Regex WindowsReservedNameRegex = new(
+        @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex SeasonFolderRegex = new(@"^Season (\d+)$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private const int MaxTitleNameLength = 100;
+    private const int MaxEpisodeNameLength = 80;
+    private const int MaxProviderIdLength = 64;
 
     public PersistenceService(
         ILibraryManager libraryManager,
@@ -95,14 +102,16 @@ public class PersistenceService
         ValidatePersistence(movie);
 
         // Build folder and file paths
-        var year = movie.ProductionYear?.ToString() ?? "Unknown";
-        var title = SanitizeFileName(movie.Name ?? "Unknown");
-        var providerId = GetProviderIdTag(movie);
-
-        var folderName = $"{title} ({year}) {providerId}";
-
-        var folderPath = Path.Combine(Config.GetPersistencePath("movies"), folderName);
+        var moviesRoot = Config.GetPersistencePath("movies");
+        var folderName = BuildTitleFolderName(movie);
+        var folderPath = Path.Combine(moviesRoot, folderName);
         var filePath = GetMovieFilePath(movie);
+        var nfoPath = Path.ChangeExtension(filePath, ".nfo");
+
+        ValidateWriteTarget(moviesRoot, folderPath);
+        ValidateWriteTarget(moviesRoot, filePath);
+        ValidateWriteTarget(moviesRoot, nfoPath);
+        EnsureSafeStrmOverwrite(filePath);
 
         // Create folder
         Directory.CreateDirectory(folderPath);
@@ -113,7 +122,7 @@ public class PersistenceService
 
         // Write .strm file
         await WriteFileAtomicallyAsync(filePath, strmContent, cancellationToken);
-        await WriteMetadataAsync(Path.ChangeExtension(filePath, ".nfo"), movie, "movie", cancellationToken);
+        await WriteMetadataAsync(nfoPath, movie, "movie", cancellationToken);
 
         _logger.LogInformation("[PersistenceService] Created movie: {Path}", filePath);
         return folderPath;
@@ -171,18 +180,19 @@ public class PersistenceService
         ValidatePersistence(series);
 
         // Build folder path
-        var year = series.ProductionYear?.ToString() ?? "Unknown";
-        var title = SanitizeFileName(series.Name ?? "Unknown");
-        var providerId = GetProviderIdTag(series);
         var isAnime = MediarowService.IsAnime(series);
-
         var subFolder = isAnime ? "anime" : "tv";
-        var folderName = $"{title} ({year}) {providerId}";
-        var seriesPath = Path.Combine(Config.GetPersistencePath(subFolder), folderName);
+        var libraryRoot = Config.GetPersistencePath(subFolder);
+        var folderName = BuildTitleFolderName(series);
+        var seriesPath = Path.Combine(libraryRoot, folderName);
+        var tvshowNfoPath = Path.Combine(seriesPath, "tvshow.nfo");
+
+        ValidateWriteTarget(libraryRoot, seriesPath);
+        ValidateWriteTarget(libraryRoot, tvshowNfoPath);
 
         // Create series folder
         Directory.CreateDirectory(seriesPath);
-        await WriteMetadataAsync(Path.Combine(seriesPath, "tvshow.nfo"), series, "tvshow", cancellationToken);
+        await WriteMetadataAsync(tvshowNfoPath, series, "tvshow", cancellationToken);
 
         var seriesIdForUrl = imdbId ?? tvdbId;
 
@@ -198,20 +208,26 @@ public class PersistenceService
             var seasonNumber = seasonGroup.Key;
             var seasonFolder = $"Season {seasonNumber:D2}";
             var seasonPath = Path.Combine(seriesPath, seasonFolder);
+            var seasonNfoPath = Path.Combine(seasonPath, "season.nfo");
+
+            ValidateWriteTarget(libraryRoot, seasonPath);
+            ValidateWriteTarget(libraryRoot, seasonNfoPath);
 
             Directory.CreateDirectory(seasonPath);
-            await WriteSeasonMetadataAsync(seasonPath, seasonNumber, cancellationToken);
+            await WriteSeasonMetadataAsync(seasonPath, seasonNumber, cancellationToken, parentDirectoryValidated: true);
 
             foreach (var episode in seasonGroup.OrderBy(e => e.IndexNumber))
             {
                 await PersistEpisodeAsync(
                     episode,
                     series,
+                    libraryRoot,
                     seasonPath,
                     seasonNumber,
                     seriesIdForUrl!,
                     isAnime,
-                    cancellationToken);
+                    cancellationToken,
+                    parentDirectoryValidated: true);
                 persistedCount++;
             }
         }
@@ -226,13 +242,14 @@ public class PersistenceService
     /// episode tree), so their page opens without waiting for a full library scan; non-standard library layouts use a scan.
     /// </summary>
     /// <param name="source">The catalog title, whose cached episode metadata is applied to the imported episodes.</param>
-    public async Task AddToLibraryAsync(string createdPath, BaseItemKind type, BaseItemDto? source = null)
+    /// <returns><c>true</c> if direct in-memory import succeeded; <c>false</c> if deferred to a library scan or disabled.</returns>
+    public async Task<bool> AddToLibraryAsync(string createdPath, BaseItemKind type, BaseItemDto? source = null)
     {
         using var activity = TrackUse(createdPath);
         if (!Config.TriggerLibraryScan)
         {
             _logger.LogDebug("[PersistenceService] Library scan disabled in config");
-            return;
+            return false;
         }
 
         if (type == BaseItemKind.Series)
@@ -240,7 +257,7 @@ public class PersistenceService
             var catalogEpisodes = source == null ? null : _itemCache.GetEpisodesForSeries(source.Id);
             if (await TryImportSeriesAsync(createdPath, catalogEpisodes).ConfigureAwait(false))
             {
-                return;
+                return true;
             }
 
             TriggerLibraryScan();
@@ -249,15 +266,45 @@ public class PersistenceService
                 _ = Task.Run(() => RefreshSeriesAfterScanAsync(createdPath));
             }
 
-            return;
+            return false;
         }
 
         if (type == BaseItemKind.Movie && TryImportMovie(createdPath, source))
         {
-            return;
+            return true;
         }
 
         TriggerLibraryScan();
+        return false;
+    }
+
+    internal Folder? FindOwningLibraryFolder(string itemFolderPath)
+    {
+        if (string.IsNullOrWhiteSpace(itemFolderPath))
+        {
+            return null;
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var current = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(itemFolderPath));
+        while (!string.IsNullOrEmpty(current))
+        {
+            var normalized = Path.TrimEndingDirectorySeparator(current);
+            if (_libraryManager.FindByPath(normalized, true) is Folder folder && folder is not CollectionFolder)
+            {
+                return folder;
+            }
+
+            var parent = Path.GetDirectoryName(normalized);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, normalized, comparison))
+            {
+                break;
+            }
+
+            current = parent;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -271,12 +318,17 @@ public class PersistenceService
             return false;
         }
 
+        if (_libraryManager.IsScanRunning)
+        {
+            _logger.LogDebug("[PersistenceService] Library scan is running; deferring direct movie import for {Path}", movieFolder);
+            return false;
+        }
+
         try
         {
-            var libraryPath = Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(movieFolder)) ?? string.Empty);
-            if (_libraryManager.FindByPath(libraryPath, true) is not Folder libraryFolder || libraryFolder is CollectionFolder)
+            if (FindOwningLibraryFolder(movieFolder) is not { } libraryFolder)
             {
-                _logger.LogInformation("[PersistenceService] No library points directly at the movie folder's parent; using a library scan");
+                _logger.LogInformation("[PersistenceService] No library owns the movie folder or an ancestor; using a library scan");
                 return false;
             }
 
@@ -303,10 +355,17 @@ public class PersistenceService
                 MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
                 ImageRefreshMode = MetadataRefreshMode.FullRefresh
             };
+            var refreshLease = TrackUse(movieFolder);
             _ = Task.Run(async () =>
             {
+                using var _ = refreshLease;
                 try
                 {
+                    if (!Directory.Exists(movieFolder) || _libraryManager.GetItemById(existing.Id) == null)
+                    {
+                        return;
+                    }
+
                     await _providerManager.RefreshSingleItem(existing, options, CancellationToken.None).ConfigureAwait(false);
                     _logger.LogInformation("[PersistenceService] Loaded online metadata for movie {Name}", existing.Name);
                 }
@@ -338,13 +397,18 @@ public class PersistenceService
             return false;
         }
 
+        if (_libraryManager.IsScanRunning)
+        {
+            _logger.LogDebug("[PersistenceService] Library scan is running; deferring direct series import for {Path}", seriesPath);
+            return false;
+        }
+
         try
         {
-            // Library views are virtual; series belong under the physical folder each view points at.
-            var libraryPath = Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(seriesPath) ?? string.Empty);
-            if (_libraryManager.FindByPath(libraryPath, true) is not Folder libraryFolder || libraryFolder is CollectionFolder)
+            // Library views are virtual; series belong under the physical folder each view points at (or an ancestor root).
+            if (FindOwningLibraryFolder(seriesPath) is not { } libraryFolder)
             {
-                _logger.LogInformation("[PersistenceService] No library points directly at the series folder's parent; using a library scan");
+                _logger.LogInformation("[PersistenceService] No library owns the series folder or an ancestor; using a library scan");
                 return false;
             }
 
@@ -385,12 +449,24 @@ public class PersistenceService
                 created += CreateSeasonEpisodes(series, season, catalogEpisodes);
             }
 
+            var refreshLease = TrackUse(seriesPath);
             _ = Task.Run(async () =>
             {
+                using var _ = refreshLease;
                 try
                 {
+                    if (!Directory.Exists(seriesPath))
+                    {
+                        return;
+                    }
+
                     foreach (var season in seasons)
                     {
+                        if (!Directory.Exists(seriesPath))
+                        {
+                            return;
+                        }
+
                         await RefreshSeasonAsync(season).ConfigureAwait(false);
                     }
                 }
@@ -467,6 +543,11 @@ public class PersistenceService
     private async Task RefreshSeasonAsync(Season season)
     {
         using var activity = TrackUse(season.Path);
+        if (string.IsNullOrEmpty(season.Path) || !Directory.Exists(season.Path))
+        {
+            return;
+        }
+
         var directoryService = new DirectoryService(_fileSystem!);
         await season.ValidateChildren(new Progress<double>(), new MetadataRefreshOptions(directoryService), recursive: true).ConfigureAwait(false);
 
@@ -520,12 +601,22 @@ public class PersistenceService
     {
         try
         {
+            if (!Directory.Exists(seriesPath))
+            {
+                return;
+            }
+
             var expectedEpisodes = Directory.EnumerateFiles(seriesPath, "*.strm", SearchOption.AllDirectories).Count();
             Series? series = null;
             var idlePolls = 0;
             for (var attempt = 0; attempt < 300; attempt++)
             {
                 await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                if (!Directory.Exists(seriesPath))
+                {
+                    return;
+                }
+
                 series ??= _libraryManager.FindByPath(seriesPath, true) as Series;
                 if (series == null || _libraryManager.IsScanRunning)
                 {
@@ -563,8 +654,14 @@ public class PersistenceService
     /// </summary>
     private async Task RefreshSeriesOnlineAsync(string seriesPath)
     {
+        using var activity = TrackUse(seriesPath);
         try
         {
+            if (!Directory.Exists(seriesPath))
+            {
+                return;
+            }
+
             // Re-read the series so the catalog name/artwork applied by the resolver is kept.
             if (_libraryManager.FindByPath(seriesPath, true) is not Series series)
             {
@@ -578,7 +675,12 @@ public class PersistenceService
             }).Items;
             foreach (var season in seasons)
             {
-                await RemoveLockAsync(Path.Combine(season.Path ?? string.Empty, "season.nfo")).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(season.Path) || !Directory.Exists(season.Path))
+                {
+                    continue;
+                }
+
+                await RemoveLockAsync(Path.Combine(season.Path, "season.nfo")).ConfigureAwait(false);
             }
 
             var options = new MetadataRefreshOptions(new DirectoryService(_fileSystem!))
@@ -588,6 +690,11 @@ public class PersistenceService
             };
             foreach (var item in seasons.Prepend(series))
             {
+                if (!Directory.Exists(seriesPath))
+                {
+                    return;
+                }
+
                 item.IsLocked = false;
                 await _libraryManager.UpdateItemAsync(item, item.GetParent(), ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
                 await _providerManager!.RefreshSingleItem(item, options, CancellationToken.None).ConfigureAwait(false);
@@ -601,12 +708,14 @@ public class PersistenceService
         }
     }
 
-    private static async Task RemoveLockAsync(string nfoPath)
+    public static async Task RemoveLockAsync(string nfoPath)
     {
-        if (!File.Exists(nfoPath))
+        if (string.IsNullOrWhiteSpace(nfoPath) || !Path.IsPathFullyQualified(nfoPath) || !File.Exists(nfoPath))
         {
             return;
         }
+
+        EnsureNoReparsePointOnPath(nfoPath);
 
         var document = XDocument.Load(nfoPath);
         var locks = document.Root?.Elements("lockdata").ToList();
@@ -617,7 +726,11 @@ public class PersistenceService
         }
     }
 
-    private static Task WriteSeasonMetadataAsync(string seasonPath, int seasonNumber, CancellationToken cancellationToken)
+    private static Task WriteSeasonMetadataAsync(
+        string seasonPath,
+        int seasonNumber,
+        CancellationToken cancellationToken,
+        bool parentDirectoryValidated = false)
     {
         var path = Path.Combine(seasonPath, "season.nfo");
         if (File.Exists(path))
@@ -629,7 +742,7 @@ public class PersistenceService
             new XElement("title", seasonNumber == 0 ? "Specials" : $"Season {seasonNumber}"),
             new XElement("seasonnumber", seasonNumber),
             new XElement("lockdata", "true"));
-        return WriteFileAtomicallyAsync(path, new XDocument(root).ToString(), cancellationToken);
+        return WriteFileAtomicallyAsync(path, new XDocument(root).ToString(), cancellationToken, parentDirectoryValidated);
     }
 
     /// <summary>
@@ -638,19 +751,26 @@ public class PersistenceService
     private async Task PersistEpisodeAsync(
         BaseItemDto episode,
         BaseItemDto series,
+        string writeRoot,
         string seasonPath,
         int seasonNumber,
         string seriesIdForUrl,
         bool isAnime,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool parentDirectoryValidated = false)
     {
         var episodeNumber = episode.IndexNumber ?? 1;
-        var seriesTitle = SanitizeFileName(series.Name ?? "Unknown");
-        var episodeTitle = SanitizeFileName(episode.Name ?? $"Episode {episodeNumber}");
+        var seriesTitle = SanitizeFileName(series.Name ?? "Unknown", MaxTitleNameLength);
+        var episodeTitle = SanitizeFileName(episode.Name ?? $"Episode {episodeNumber}", MaxEpisodeNameLength);
 
         // Format: "Series Name - S01E01 - Episode Title.strm"
         var fileName = $"{seriesTitle} - S{seasonNumber:D2}E{episodeNumber:D2} - {episodeTitle}.strm";
         var filePath = Path.Combine(seasonPath, fileName);
+        var nfoPath = Path.ChangeExtension(filePath, ".nfo");
+
+        ValidateWriteTarget(writeRoot, filePath, parentDirectoryValidated);
+        ValidateWriteTarget(writeRoot, nfoPath, parentDirectoryValidated);
+        EnsureSafeStrmOverwrite(filePath, parentDirectoryValidated);
 
         // Build .strm content with placeholder URL
         // The mediarow:// placeholder identifies the episode; real streams are resolved at playback time
@@ -679,8 +799,8 @@ public class PersistenceService
             }
         }
 
-        await WriteFileAtomicallyAsync(filePath, strmContent, cancellationToken);
-        await WriteMetadataAsync(Path.ChangeExtension(filePath, ".nfo"), episode, "episodedetails", cancellationToken);
+        await WriteFileAtomicallyAsync(filePath, strmContent, cancellationToken, parentDirectoryValidated);
+        await WriteMetadataAsync(nfoPath, episode, "episodedetails", cancellationToken, parentDirectoryValidated);
         _logger.LogDebug("[PersistenceService] Created episode: {Path}", filePath);
     }
 
@@ -704,7 +824,12 @@ public class PersistenceService
         }
     }
 
-    private async Task WriteMetadataAsync(string path, BaseItemDto item, string elementName, CancellationToken cancellationToken)
+    private async Task WriteMetadataAsync(
+        string path,
+        BaseItemDto item,
+        string elementName,
+        CancellationToken cancellationToken,
+        bool parentDirectoryValidated = false)
     {
         if (File.Exists(path))
         {
@@ -742,20 +867,138 @@ public class PersistenceService
         // from querying online providers for every item, which made large series take minutes to appear.
         // Series locks are removed again once the scan finishes (see CompleteSeriesMetadataAsync).
         if (elementName is "episodedetails" or "tvshow") root.Add(new XElement("lockdata", "true"));
-        await WriteFileAtomicallyAsync(path, new XDocument(root).ToString(), cancellationToken);
+        await WriteFileAtomicallyAsync(path, new XDocument(root).ToString(), cancellationToken, parentDirectoryValidated);
     }
 
-    private static async Task WriteFileAtomicallyAsync(string path, string content, CancellationToken cancellationToken)
+    private static async Task WriteFileAtomicallyAsync(
+        string path,
+        string content,
+        CancellationToken cancellationToken,
+        bool parentDirectoryValidated = false)
     {
+        if (parentDirectoryValidated)
+        {
+            EnsureNoReparsePointOnTargetOnly(path);
+        }
+        else
+        {
+            EnsureNoReparsePointOnPath(path);
+        }
+
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             await File.WriteAllTextAsync(temporary, content, cancellationToken);
+            if (parentDirectoryValidated)
+            {
+                EnsureNoReparsePointOnTargetOnly(path);
+            }
+            else
+            {
+                EnsureNoReparsePointOnPath(path);
+            }
             File.Move(temporary, path, overwrite: true);
         }
         finally
         {
             if (File.Exists(temporary)) File.Delete(temporary);
+        }
+    }
+
+    public static void ValidateWriteTarget(string rootPath, string targetPath, bool parentDirectoryValidated = false)
+    {
+        if (!Path.IsPathFullyQualified(rootPath) || !Path.IsPathFullyQualified(targetPath))
+        {
+            throw new InvalidOperationException("Persistence target paths must be fully qualified.");
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
+        var normalizedTarget = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetPath));
+        var rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
+
+        if (!normalizedTarget.StartsWith(rootPrefix, comparison))
+        {
+            throw new InvalidOperationException("Persistence target path escapes the configured library root.");
+        }
+
+        if (parentDirectoryValidated)
+        {
+            EnsureNoReparsePointOnTargetOnly(normalizedTarget);
+        }
+        else
+        {
+            EnsureNoReparsePointOnPath(normalizedTarget);
+        }
+    }
+
+    private static void EnsureNoReparsePointOnTargetOnly(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new InvalidOperationException("Persistence path must not be empty.");
+        }
+
+        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if ((File.Exists(normalized) || Directory.Exists(normalized)) &&
+            (File.GetAttributes(normalized) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidOperationException("Refusing to write through a symlink or junction.");
+        }
+    }
+
+    private static void EnsureNoReparsePointOnPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new InvalidOperationException("Persistence path must not be empty.");
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+
+        if ((File.Exists(normalized) || Directory.Exists(normalized)) &&
+            (File.GetAttributes(normalized) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidOperationException("Refusing to write through a symlink or junction.");
+        }
+
+        for (var current = Path.GetDirectoryName(normalized);
+             !string.IsNullOrEmpty(current);
+             current = Path.GetDirectoryName(current))
+        {
+            if (Directory.Exists(current) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new InvalidOperationException("Refusing to write under a symlink or junction ancestor.");
+            }
+
+            var parent = Path.GetDirectoryName(current);
+            if (string.Equals(parent, current, comparison))
+            {
+                break;
+            }
+        }
+    }
+
+    public static void EnsureSafeStrmOverwrite(string filePath, bool parentDirectoryValidated = false)
+    {
+        if (!File.Exists(filePath))
+        {
+            return;
+        }
+
+        if (parentDirectoryValidated)
+        {
+            EnsureNoReparsePointOnTargetOnly(filePath);
+        }
+        else
+        {
+            EnsureNoReparsePointOnPath(filePath);
+        }
+
+        if (new FileInfo(filePath).Length > 4096 || !StrmMarker.IsMarker(File.ReadAllText(filePath).Trim()))
+        {
+            throw new InvalidOperationException("Refusing to overwrite an existing non-Mediarow .strm file.");
         }
     }
 
@@ -782,40 +1025,7 @@ public class PersistenceService
             return null;
         }
 
-        var providerPriority = item.Type == BaseItemKind.Series
-            ? new[] { "Imdb", "Tvdb", "Tmdb", "AniList" }
-            : new[] { "Imdb", "Tmdb", "Tvdb", "AniList" };
-
-        foreach (var providerName in providerPriority)
-        {
-            if (!providerIds.TryGetValue(providerName, out var providerId) || string.IsNullOrWhiteSpace(providerId))
-            {
-                continue;
-            }
-
-            var query = new InternalItemsQuery
-            {
-                HasAnyProviderId = new Dictionary<string, string> { { providerName, providerId } },
-                Recursive = true
-            };
-
-            if (item.Type == BaseItemKind.Movie)
-            {
-                query.IncludeItemTypes = new[] { BaseItemKind.Movie };
-            }
-            else if (item.Type == BaseItemKind.Series)
-            {
-                query.IncludeItemTypes = new[] { BaseItemKind.Series };
-            }
-
-            var result = _libraryManager.GetItemsResult(query);
-            var match = result.Items.FirstOrDefault();
-            if (match != null)
-            {
-                return match;
-            }
-        }
-
+        // Fast path: check persisted destination path first (1 indexed lookup instead of sequential provider DB queries).
         string category = item.Type == BaseItemKind.Movie ? "movies" : MediarowService.IsAnime(item) ? "anime" : "tv";
         if (Path.IsPathFullyQualified(Config.GetPersistencePath(category)))
         {
@@ -823,14 +1033,61 @@ public class PersistenceService
             var byPath = _libraryManager.FindByPath(path, item.Type == BaseItemKind.Series);
             if (byPath?.GetBaseItemKind() == item.Type) return byPath;
         }
-        return null;
+
+        var providerPriority = item.Type == BaseItemKind.Series
+            ? new[] { "Imdb", "Tvdb", "Tmdb", "AniList" }
+            : new[] { "Imdb", "Tmdb", "Tvdb", "AniList" };
+
+        var lookupIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var providerName in providerPriority)
+        {
+            if (providerIds.TryGetValue(providerName, out var providerId) && !string.IsNullOrWhiteSpace(providerId))
+            {
+                lookupIds[providerName] = providerId;
+            }
+        }
+
+        if (lookupIds.Count == 0)
+        {
+            return null;
+        }
+
+        var query = new InternalItemsQuery
+        {
+            HasAnyProviderId = lookupIds,
+            Recursive = true,
+            Limit = 1
+        };
+
+        if (item.Type == BaseItemKind.Movie)
+        {
+            query.IncludeItemTypes = new[] { BaseItemKind.Movie };
+        }
+        else if (item.Type == BaseItemKind.Series)
+        {
+            query.IncludeItemTypes = new[] { BaseItemKind.Series };
+        }
+
+        var result = _libraryManager.GetItemsResult(query);
+        return result.Items.FirstOrDefault();
     }
 
     public string GetMovieFilePath(BaseItemDto movie)
     {
         var year = movie.ProductionYear?.ToString() ?? "Unknown";
-        var title = SanitizeFileName(movie.Name ?? "Unknown");
-        return Path.Combine(Config.GetPersistencePath("movies"), $"{title} ({year}) {GetProviderIdTag(movie)}", $"{title} ({year}).strm");
+        var title = SanitizeFileName(movie.Name ?? "Unknown", MaxTitleNameLength);
+        var folderName = BuildTitleFolderName(movie);
+        return Path.Combine(Config.GetPersistencePath("movies"), folderName, $"{title} ({year}).strm");
+    }
+
+    private static string BuildTitleFolderName(BaseItemDto item)
+    {
+        var year = item.ProductionYear?.ToString() ?? "Unknown";
+        var title = SanitizeFileName(item.Name ?? "Unknown", MaxTitleNameLength);
+        var providerId = GetProviderIdTag(item);
+        return string.IsNullOrEmpty(providerId)
+            ? $"{title} ({year})"
+            : $"{title} ({year}) {providerId}";
     }
 
     public async Task ApplyCatalogMetadataAsync(BaseItem target, BaseItemDto source, CancellationToken cancellationToken)
@@ -880,25 +1137,25 @@ public class PersistenceService
         // Check for AniList first (for anime)
         if (providerIds.TryGetValue("AniList", out var anilistId) && !string.IsNullOrEmpty(anilistId))
         {
-            return $"[anilistid-{SanitizeFileName(anilistId)}]";
+            return $"[anilistid-{SanitizeFileName(anilistId, MaxProviderIdLength)}]";
         }
 
         // Then IMDB
         if (providerIds.TryGetValue("Imdb", out var imdbId) && !string.IsNullOrEmpty(imdbId))
         {
-            return $"[imdbid-{SanitizeFileName(imdbId)}]";
+            return $"[imdbid-{SanitizeFileName(imdbId, MaxProviderIdLength)}]";
         }
 
         // Then TVDB
         if (providerIds.TryGetValue("Tvdb", out var tvdbId) && !string.IsNullOrEmpty(tvdbId))
         {
-            return $"[tvdbid-{SanitizeFileName(tvdbId)}]";
+            return $"[tvdbid-{SanitizeFileName(tvdbId, MaxProviderIdLength)}]";
         }
 
         // Then TMDB
         if (providerIds.TryGetValue("Tmdb", out var tmdbId) && !string.IsNullOrEmpty(tmdbId))
         {
-            return $"[tmdbid-{SanitizeFileName(tmdbId)}]";
+            return $"[tmdbid-{SanitizeFileName(tmdbId, MaxProviderIdLength)}]";
         }
 
         return "";
@@ -907,20 +1164,42 @@ public class PersistenceService
     /// <summary>
     /// Sanitize a string for use in file/folder names.
     /// </summary>
-    private static string SanitizeFileName(string name)
+    public static string SanitizeFileName(string name, int maxLength = MaxTitleNameLength)
     {
         if (string.IsNullOrEmpty(name))
         {
             return "Unknown";
         }
 
-        // Remove invalid characters
+        // Remove ASCII control characters (0x00-0x1F) and invalid filesystem characters
         var sanitized = InvalidCharsRegex.Replace(name, "");
 
-        // Trim whitespace and dots from ends
-        sanitized = sanitized.Trim().TrimEnd('.');
+        // Collapse whitespace runs to a single space
+        sanitized = WhitespaceRegex.Replace(sanitized, " ");
 
-        // Ensure not empty after sanitization
+        // Trim leading/trailing spaces and dots
+        sanitized = sanitized.Trim(' ', '.');
+
+        if (maxLength > 0 && sanitized.Length > maxLength)
+        {
+            sanitized = sanitized[..maxLength].Trim(' ', '.');
+        }
+
+        if (string.IsNullOrEmpty(sanitized))
+        {
+            return "Unknown";
+        }
+
+        // Prefix Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+        if (WindowsReservedNameRegex.IsMatch(sanitized))
+        {
+            sanitized = "_" + sanitized;
+            if (maxLength > 0 && sanitized.Length > maxLength)
+            {
+                sanitized = sanitized[..maxLength].Trim(' ', '.');
+            }
+        }
+
         return string.IsNullOrEmpty(sanitized) ? "Unknown" : sanitized;
     }
 
@@ -953,13 +1232,9 @@ public class PersistenceService
     /// </summary>
     public string GetSeriesFolderPath(BaseItemDto series)
     {
-        var year = series.ProductionYear?.ToString() ?? "Unknown";
-        var title = SanitizeFileName(series.Name ?? "Unknown");
-        var providerId = GetProviderIdTag(series);
         var isAnime = MediarowService.IsAnime(series);
-
         var subFolder = isAnime ? "anime" : "tv";
-        var folderName = $"{title} ({year}) {providerId}";
+        var folderName = BuildTitleFolderName(series);
         return Path.Combine(Config.GetPersistencePath(subFolder), folderName);
     }
 
@@ -1039,16 +1314,26 @@ public class PersistenceService
             return [];
         }
 
+        EnsureNoReparsePointOnPath(seriesPath);
+        var writeRoot = TemporaryItemActivity.GetLibraryRoot(Config, seriesPath, isSeries: true) ?? seriesPath;
         var isAnime = MediarowService.IsAnime(series);
         var written = new List<(int Season, int Episode)>(newEpisodes.Count);
+        var validatedSeasons = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var episode in newEpisodes)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var seasonNumber = episode.ParentIndexNumber!.Value;
             var seasonPath = FindSeasonFolder(seriesPath, seasonNumber) ?? Path.Combine(seriesPath, $"Season {seasonNumber:D2}");
-            Directory.CreateDirectory(seasonPath);
-            await WriteSeasonMetadataAsync(seasonPath, seasonNumber, cancellationToken).ConfigureAwait(false);
-            await PersistEpisodeAsync(episode, series, seasonPath, seasonNumber, seriesIdForUrl, isAnime, cancellationToken).ConfigureAwait(false);
+            var seasonNfoPath = Path.Combine(seasonPath, "season.nfo");
+            if (validatedSeasons.Add(seasonPath))
+            {
+                ValidateWriteTarget(writeRoot, seasonPath);
+                ValidateWriteTarget(writeRoot, seasonNfoPath, parentDirectoryValidated: true);
+                Directory.CreateDirectory(seasonPath);
+                await WriteSeasonMetadataAsync(seasonPath, seasonNumber, cancellationToken, parentDirectoryValidated: true).ConfigureAwait(false);
+            }
+            await PersistEpisodeAsync(episode, series, writeRoot, seasonPath, seasonNumber, seriesIdForUrl, isAnime, cancellationToken, parentDirectoryValidated: true).ConfigureAwait(false);
             written.Add((seasonNumber, episode.IndexNumber!.Value));
         }
 
@@ -1079,6 +1364,12 @@ public class PersistenceService
         using var activity = TrackUse(seriesPath);
         if (_fileSystem == null)
         {
+            return null;
+        }
+
+        if (_libraryManager.IsScanRunning)
+        {
+            _logger.LogDebug("[PersistenceService] Library scan is running; deferring direct episode import for {Path}", seriesPath);
             return null;
         }
 
@@ -1123,16 +1414,28 @@ public class PersistenceService
 
             if (affected.Count > 0 || relocked.Count > 0)
             {
+                var refreshLease = TrackUse(seriesPath);
                 _ = Task.Run(async () =>
                 {
+                    using var _ = refreshLease;
                     try
                     {
+                        if (!Directory.Exists(seriesPath) || _libraryManager.FindByPath(seriesPath, true) == null)
+                        {
+                            return;
+                        }
+
                         foreach (var season in affected)
                         {
+                            if (!Directory.Exists(seriesPath))
+                            {
+                                return;
+                            }
+
                             await RefreshSeasonAsync(season).ConfigureAwait(false);
                         }
 
-                        foreach (var season in relocked.Where(season => !string.IsNullOrEmpty(season.Path)))
+                        foreach (var season in relocked.Where(season => !string.IsNullOrEmpty(season.Path) && Directory.Exists(season.Path)))
                         {
                             await RemoveLockAsync(Path.Combine(season.Path, "season.nfo")).ConfigureAwait(false);
                         }

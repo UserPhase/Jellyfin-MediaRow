@@ -1,5 +1,8 @@
+using System.Net;
 using System.Reflection;
 using System.Security.Claims;
+using System.Text;
+using System.Text.Json;
 using Jellyfin.Data;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
@@ -9,6 +12,7 @@ using Jellyfin.Plugin.Mediarow.Api;
 using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Filters;
 using Jellyfin.Plugin.Mediarow.HomeScreen;
+using Jellyfin.Plugin.Mediarow.Providers;
 using Jellyfin.Plugin.Mediarow.Services;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
@@ -19,6 +23,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Globalization;
+using MediaBrowser.Model.Querying;
 using MediaBrowser.Model.Serialization;
 using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Http;
@@ -135,10 +140,70 @@ public class FinalAuditRegressionTests
         var host = Proxy<IServerApplicationHost>.Create((_, _) => "audit");
         var data = Proxy<IUserDataManager>.Create((_, _) => null);
         var filter = new ItemLookupFilter(f.Cache, factory, null!, null!, host, library, data, f.Users, null!,
-            NullLogger<ItemLookupFilter>.Instance, null!, null!, null!, guard, null!);
+            NullLogger<ItemLookupFilter>.Instance, null!, null!, guard, null!);
         var context = f.Context("UserLibrary", "GetItem", new() { ["itemId"] = Guid.ParseExact(alias, "N"), ["userId"] = f.User.Id });
         await filter.OnActionExecutionAsync(context, () => throw new Exception("Should have returned control to authorized native action."));
         Assert.IsType<NotFoundResult>(context.Result);
+    }
+
+    [Fact]
+    public async Task NativeMovieDetailsReturnBeforeColdStreamLookupAndIncludeWarmChoices()
+    {
+        using var f = new Fixture();
+        f.Config.StreamProvider = StreamProvider.AIOStreams;
+        f.Config.AIOStreamsUrl = "https://addon.test";
+        f.Config.CheckForUpdatesOnView = false;
+        var dto = f.Movie();
+        var movie = new VisibleMovie { Id = dto.Id, Path = Path.Combine(f.Root, "title.strm"), ProviderIds = dto.ProviderIds! };
+        await File.WriteAllTextAsync(movie.Path, "dynamiclibrary://movie/tt1234567");
+        var library = Proxy<ILibraryManager>.Create((method, _) => method.Name == "GetItemById" ? movie : null);
+        var host = Proxy<IServerApplicationHost>.Create((_, _) => "http://127.0.0.1:8096");
+        using var handler = new DetailsAddonHandler();
+        var factory = Proxy<IHttpClientFactory>.Create((_, _) => new HttpClient(handler, disposeHandler: false));
+        var client = new AIOStreamsClient(factory, f.Memory, NullLogger<AIOStreamsClient>.Instance);
+        var provider = new DynamicAioStreamsMediaSourceProvider(client, library, null!, f.Memory,
+            NullLogger<DynamicAioStreamsMediaSourceProvider>.Instance, f.Cache, new AioStreamsHttpRelay(f.Memory, host));
+        var filter = new ItemLookupFilter(f.Cache, null!, null!, null!, host, library, null!, f.Users, null!,
+            NullLogger<ItemLookupFilter>.Instance, provider, null!, f.Guard(library), null!);
+
+        Task RequestDetailsAsync()
+        {
+            var context = f.Context("UserLibrary", "GetItem", new() { ["itemId"] = movie.Id });
+            return filter.OnActionExecutionAsync(context,
+                () => Task.FromResult(new ActionExecutedContext(context, [], new object()) { Result = new OkObjectResult(dto) }));
+        }
+
+        await RequestDetailsAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(1, handler.Calls);
+        Assert.False(handler.Release.Task.IsCompleted);
+        Assert.Null(dto.MediaSources);
+
+        // Playback can join the same lookup while details are already visible.
+        var playback = provider.GetMediaSources(movie, default);
+        handler.Release.SetResult();
+        var resolved = Assert.Single(await playback);
+        await RequestDetailsAsync();
+        var warm = Assert.Single(dto.MediaSources!);
+        Assert.Equal(resolved.Id, warm.Id);
+        Assert.EndsWith("_" + resolved.OpenToken, warm.OpenToken, StringComparison.Ordinal);
+        Assert.Empty(warm.MediaStreams);
+        Assert.Equal(1, handler.Calls);
+    }
+
+    private sealed class DetailsAddonHandler : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            await Release.Task.WaitAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"streams":[{"name":"1080p","url":"https://media.test/file.mkv"}]}""", Encoding.UTF8, "application/json"),
+            };
+        }
     }
 
     [Fact]
@@ -156,7 +221,7 @@ public class FinalAuditRegressionTests
         var factory = new SearchResultFactory(null!, null!, null!, null!, f.Cache, null!, library, NullLogger<SearchResultFactory>.Instance);
         var filter = new ItemLookupFilter(f.Cache, factory, null!, null!, Proxy<IServerApplicationHost>.Create((_, _) => "audit"), library,
             Proxy<IUserDataManager>.Create((_, _) => null), f.Users, null!, NullLogger<ItemLookupFilter>.Instance,
-            null!, null!, null!, f.Guard(library), null!);
+            null!, null!, f.Guard(library), null!);
         var context = f.Context("UserLibrary", "GetItem", new() { ["itemId"] = Guid.ParseExact(alias, "N"), ["userId"] = f.User.Id });
         await filter.OnActionExecutionAsync(context, () => throw new Exception("Virtual alias should be resolved."));
         var dto = Assert.IsType<BaseItemDto>(Assert.IsType<OkObjectResult>(context.Result).Value);
@@ -282,6 +347,86 @@ public class FinalAuditRegressionTests
         Assert.Empty((await manager.ExecuteAsync(section.Id, request)).Items);
     }
 
+    [Fact]
+    public async Task ResolveRecoversOnlyTheCallersColdMovieSnapshotAndRechecksAccess()
+    {
+        using var f = new Fixture();
+        var movie = f.Movie();
+        Movie native = new VisibleMovie { Id = Guid.NewGuid() };
+        var library = Proxy<ILibraryManager>.Create((method, args) => method.Name switch
+        {
+            "GetItemsResult" => new QueryResult<BaseItem>([native]),
+            "GetItemById" when (Guid)args![0]! == native.Id => native,
+            _ => null
+        });
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        tracker.SaveResumeItem(Guid.NewGuid(), movie, 50);
+        var controller = f.PlaybackController(library, tracker);
+        Assert.IsType<NotFoundResult>(await controller.ResolvePlaybackItem(movie.Id, default));
+
+        tracker.SaveResumeItem(f.User.Id, movie, 50);
+        controller = f.PlaybackController(library, new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance));
+        var result = Assert.IsType<OkObjectResult>(await controller.ResolvePlaybackItem(movie.Id, default));
+        Assert.Equal(native.Id, JsonSerializer.SerializeToElement(result.Value).GetProperty("ItemId").GetGuid());
+        Assert.Null(f.Cache.GetItem(movie.Id));
+
+        f.User.MaxParentalRatingScore = 5;
+        Assert.IsType<NotFoundResult>(await controller.ResolvePlaybackItem(movie.Id, default));
+        f.User.MaxParentalRatingScore = 13;
+        native = new FolderHiddenMovie { Id = native.Id };
+        Assert.IsType<NotFoundResult>(await controller.ResolvePlaybackItem(movie.Id, default));
+    }
+
+    [Fact]
+    public async Task ContinueWatchingEpisodeWaitsForExactNativeEpisodeAndRechecksVisibility()
+    {
+        using var f = new Fixture();
+        var series = new VisibleSeries { Id = Guid.NewGuid() };
+        var episode = new VisibleEpisode { Id = Guid.NewGuid(), SeriesId = series.Id, ParentIndexNumber = 2, IndexNumber = 3 };
+        var sibling = new VisibleEpisode { Id = Guid.NewGuid(), SeriesId = series.Id, ParentIndexNumber = 2, IndexNumber = 4 };
+        var otherSeriesEpisode = new VisibleEpisode { Id = Guid.NewGuid(), SeriesId = Guid.NewGuid(), ParentIndexNumber = 2, IndexNumber = 3 };
+        var placeholder = new VisibleEpisode { Id = Guid.NewGuid(), SeriesId = series.Id, ParentIndexNumber = 2, IndexNumber = 3, Missing = true };
+        var snapshot = new BaseItemDto { Id = Guid.NewGuid(), Type = BaseItemKind.Episode, OfficialRating = "PG",
+            ProviderIds = new() { ["SeriesImdb"] = "tt1234567" }, ParentIndexNumber = 2, IndexNumber = 3 };
+        IReadOnlyList<BaseItem> episodes = [sibling, otherSeriesEpisode, placeholder];
+        var library = Proxy<ILibraryManager>.Create((method, args) => method.Name switch
+        {
+            "GetItemsResult" when ((InternalItemsQuery)args![0]!).HasAnyProviderId?.GetValueOrDefault("Imdb") == "tt1234567" =>
+                new QueryResult<BaseItem>([series]),
+            "GetItemList" when ((InternalItemsQuery)args![0]!).ParentId == series.Id => episodes,
+            "GetItemById" when (Guid)args![0]! == series.Id => series,
+            "GetItemById" when (Guid)args![0]! == episode.Id => episode,
+            _ => null
+        });
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        tracker.SaveResumeItem(f.User.Id, snapshot, 50);
+        var section = new VirtualContinueWatchingSection(f.Cache, tracker,
+            new HomeSectionDefinition { Id = "Mediarow_ContinueWatching", Enabled = true, Limit = 20 });
+        var request = new HomeSectionRequest { UserId = f.User.Id };
+        Assert.Equal(snapshot.Id, Assert.Single((await section.GetResultsAsync(request)).Items).Id);
+        var controller = f.PlaybackController(library, tracker);
+
+        var pending = Assert.IsType<AcceptedResult>(await controller.ResolvePlaybackItem(snapshot.Id, default));
+        var pendingBody = JsonSerializer.SerializeToElement(pending.Value);
+        Assert.False(pendingBody.GetProperty("Resolved").GetBoolean());
+        Assert.Contains("open the series from Search", pendingBody.GetProperty("Message").GetString());
+        episodes = [sibling, otherSeriesEpisode, episode];
+        var result = Assert.IsType<OkObjectResult>(await controller.ResolvePlaybackItem(snapshot.Id, default));
+        Assert.Equal(episode.Id, JsonSerializer.SerializeToElement(result.Value).GetProperty("ItemId").GetGuid());
+        episode.Allowed = false;
+        Assert.IsType<NotFoundResult>(await controller.ResolvePlaybackItem(snapshot.Id, default));
+        episode.Allowed = true;
+        series.Allowed = false;
+        Assert.IsType<NotFoundResult>(await controller.ResolvePlaybackItem(snapshot.Id, default));
+    }
+
+    private sealed class VisibleSeries : Series
+    {
+        public bool Allowed = true;
+        public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => Allowed;
+        public override bool IsVisibleStandalone(User user) => Allowed;
+    }
+
     private sealed class HiddenEpisode : Episode
     {
         public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => false;
@@ -290,6 +435,8 @@ public class FinalAuditRegressionTests
     private sealed class VisibleEpisode : Episode
     {
         public bool Allowed = true;
+        public bool Missing;
+        public override LocationType LocationType => Missing ? LocationType.Virtual : LocationType.FileSystem;
         public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => Allowed;
         public override bool IsVisibleStandalone(User user) => Allowed;
     }
@@ -330,6 +477,16 @@ public class FinalAuditRegressionTests
             ProviderIds = new() { ["Mediarow"] = "test", ["Imdb"] = "tt1234567" } };
         public UserPermissionGuard Guard(ILibraryManager library) => new(Users, library,
             Proxy<ILocalizationManager>.Create((_, _) => new ParentalRatingScore(10, null)), Cache, Memory);
+        public MediarowController PlaybackController(ILibraryManager library, VirtualResumeTracker tracker)
+        {
+            var persistence = new PersistenceService(library, Cache, NullLogger<PersistenceService>.Instance);
+            return new MediarowController(Cache, null!, persistence, null!, NullLogger<MediarowController>.Instance,
+                new PlaybackItemResolver(null!, persistence, library, Cache), Memory, Guard(library),
+                userManager: Users, libraryManager: library, resumeTracker: tracker)
+            {
+                ControllerContext = new() { HttpContext = new DefaultHttpContext { User = Principal } }
+            };
+        }
         public ActionExecutingContext Context(string controller, string action, Dictionary<string, object?> args) => new(
             new ActionContext(new DefaultHttpContext { User = Principal }, new RouteData(), new ControllerActionDescriptor { ControllerName = controller, ActionName = action }), [], args, new object());
         public void Dispose()

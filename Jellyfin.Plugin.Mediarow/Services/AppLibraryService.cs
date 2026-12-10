@@ -31,7 +31,7 @@ public sealed class AppLibraryService
 
     private static PluginConfiguration Config => MediarowPlugin.Instance?.Configuration ?? new PluginConfiguration();
 
-    public static bool IsEnabled => Config.EnableHomeRows && Config.EnableAppLibraries;
+    public static bool IsEnabled => Config.Enabled && Config.EnableHomeRows && Config.EnableAppLibraries;
 
     public static bool ShowInWeb => Config.ShowAppLibrariesInWeb;
 

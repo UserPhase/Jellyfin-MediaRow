@@ -13,6 +13,17 @@ public class AIOStreamsResponse
     [JsonPropertyName("streams")]
     [JsonRequired]
     public List<AIOStream> Streams { get; set; } = new();
+
+    internal AIOStreamsResponse Copy()
+    {
+        var streams = new List<AIOStream>(Streams.Count);
+        foreach (var stream in Streams)
+        {
+            streams.Add(stream?.Copy()!);
+        }
+
+        return new AIOStreamsResponse { Streams = streams };
+    }
 }
 
 /// <summary>
@@ -21,7 +32,7 @@ public class AIOStreamsResponse
 public class AIOStream
 {
     /// <summary>
-    /// Gets or sets the stream source name (e.g., "AIOStreams", "Torrentio").
+    /// Gets or sets the stream source name (e.g., "AIOStreams", "ExampleAddon").
     /// </summary>
     [JsonPropertyName("name")]
     public string? Name { get; set; }
@@ -61,6 +72,13 @@ public class AIOStream
     /// </summary>
     [JsonPropertyName("behaviorHints")]
     public AIOBehaviorHints? BehaviorHints { get; set; }
+
+    internal AIOStream Copy()
+    {
+        var copy = (AIOStream)MemberwiseClone();
+        copy.BehaviorHints = BehaviorHints?.Copy();
+        return copy;
+    }
 
     /// <summary>
     /// Gets a display name combining source and title.
@@ -132,6 +150,13 @@ public class AIOBehaviorHints
     /// </summary>
     [JsonPropertyName("videoSize")]
     public long? VideoSize { get; set; }
+
+    internal AIOBehaviorHints Copy()
+    {
+        var copy = (AIOBehaviorHints)MemberwiseClone();
+        copy.ProxyHeaders = ProxyHeaders?.Copy();
+        return copy;
+    }
 }
 
 public sealed class AIOProxyHeaders
@@ -141,6 +166,12 @@ public sealed class AIOProxyHeaders
 
     [JsonPropertyName("response")]
     public Dictionary<string, string>? Response { get; set; }
+
+    internal AIOProxyHeaders Copy() => new()
+    {
+        Request = Request == null ? null : new Dictionary<string, string>(Request, Request.Comparer),
+        Response = Response == null ? null : new Dictionary<string, string>(Response, Response.Comparer),
+    };
 }
 
 /// <summary>
@@ -164,36 +195,33 @@ public static class StreamContainerHelper
     /// <summary>
     /// Detect container type from URL or filename.
     /// HLS URLs (.m3u8) are checked first since they are definitive.
-    /// Defaults to MKV when unknown (safest for debrid/usenet streams).
+    /// Defaults to MKV when unknown (safest fallback for generic HTTP streams).
     /// </summary>
     /// <param name="url">The stream URL.</param>
     /// <param name="filename">Optional filename hint (from behaviorHints).</param>
     /// <returns>Container type string.</returns>
     public static string DetectContainer(string? url, string? filename = null)
     {
-        // 1. FIRST: Check URL for HLS indicators - these are definitive
-        // HLS URLs should always be detected as HLS regardless of filename hint
+        // 1. FIRST: Check URL path for HLS indicators - these are definitive.
+        // Inspect only the URL path (never query string or fragment) so ?ref=foo.m3u8 on an MP4 does not misclassify.
         if (!string.IsNullOrEmpty(url))
         {
-            // Check for .m3u8 extension in URL path (handles query strings)
-            try
+            if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
             {
-                var uri = new Uri(url);
                 var pathExt = Path.GetExtension(uri.AbsolutePath);
-                if (pathExt.Equals(".m3u8", StringComparison.OrdinalIgnoreCase))
+                if (pathExt.Equals(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+                    uri.AbsolutePath.Contains(".m3u8", StringComparison.OrdinalIgnoreCase))
                 {
                     return "hls";
                 }
             }
-            catch
+            else
             {
-                // URL parsing failed, try fallback
-            }
-
-            // Fallback: check for .m3u8 anywhere in URL
-            if (url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase))
-            {
-                return "hls";
+                var pathOnly = url.Split(['?', '#'], 2)[0];
+                if (pathOnly.Contains(".m3u8", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "hls";
+                }
             }
         }
 
@@ -225,7 +253,7 @@ public static class StreamContainerHelper
             }
         }
 
-        // 4. Default to mkv (safest for debrid/usenet - Jellyfin will handle it)
+        // 4. Default to mkv (safest fallback for generic HTTP streams - Jellyfin will handle it)
         return "mkv";
     }
 }

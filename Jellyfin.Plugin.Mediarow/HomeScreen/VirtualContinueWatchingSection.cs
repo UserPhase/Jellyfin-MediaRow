@@ -1,3 +1,4 @@
+using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Mediarow.Services;
 using Jellyfin.Plugin.Mediarow.Configuration;
 using MediaBrowser.Model.Dto;
@@ -45,6 +46,7 @@ public sealed class VirtualContinueWatchingSection : IHomeSection
                     PlaybackPositionTicks = snapshot.PlaybackPositionTicks,
                     LastPlayedDate = snapshot.LastPlayedDate
                 }))
+            .Where(item => item.Type is BaseItemKind.Movie or BaseItemKind.Series or BaseItemKind.Episode)
             .Where(item => HomeRowContentFilter.Matches(item, config, contentCategory))
             .OrderByDescending(item => item.UserData?.LastPlayedDate)
             .Take(Limit)

@@ -40,11 +40,13 @@ public class WatchedItemCleanupTask(
         {
             var config = Config;
             if (!Enabled(config) || libraryManager.IsScanRunning || episodeSync?.IsSweeping == true) return;
-            var categories = new List<string>();
-            if (config.CleanupWatchedMovies) categories.Add("movies");
-            if (config.CleanupCompletedSeries) categories.AddRange(["tv", "anime"]);
-            if (categories.Any(category => !Path.IsPathFullyQualified(config.GetPersistencePath(category))))
-                throw new InvalidOperationException("Watched cleanup requires absolute persistent library folders.");
+            var hasValidMoviesPath = !config.CleanupWatchedMovies ||
+                Path.IsPathFullyQualified(config.GetPersistencePath("movies"));
+            var hasValidSeriesPath = !config.CleanupCompletedSeries ||
+                Path.IsPathFullyQualified(config.GetPersistencePath("tv")) ||
+                Path.IsPathFullyQualified(config.GetPersistencePath("anime"));
+            if (!hasValidMoviesPath || !hasValidSeriesPath)
+                throw new InvalidOperationException("Watched cleanup requires at least one absolute persistent library folder for each enabled cleanup type.");
 
             var items = libraryManager.GetItemsResult(new InternalItemsQuery
             {
@@ -86,7 +88,14 @@ public class WatchedItemCleanupTask(
                         // Recheck after the potentially slow inventory/user-data and filesystem reads.
                         if (!Eligible(item, currentChildren) || !Enabled(Config, series) || libraryManager.IsScanRunning || episodeSync?.IsSweeping == true ||
                             TemporaryItemActivity.GetLibraryRoot(Config, titlePath, series) != root) return false;
-                        WatchedItemCleanup.DeleteOwnedFilesInLibrary(root, titlePath, series, currentStreams);
+                        try
+                        {
+                            WatchedItemCleanup.DeleteOwnedFilesInLibrary(root, titlePath, series, currentStreams);
+                        }
+                        catch (PartialCleanupException ex) when (ex.AllStreamsDeleted)
+                        {
+                            logger.LogWarning(ex, "[Mediarow] Removed all stream files for {Type} {ItemId}, but leftover metadata or folder cleanup failed; removing library entry", series ? "series" : "movie", item.Id);
+                        }
                         libraryManager.DeleteItem(item, new DeleteOptions { DeleteFileLocation = false, DeleteFromExternalProvider = false }, notifyParentItem: true);
                         logger.LogInformation("[Mediarow] Removed watched {Type} {ItemId}", series ? "series" : "movie", item.Id);
                         return true;

@@ -107,9 +107,9 @@ public sealed class AioStreamsPlaybackTests
     public void StreamDisplayName_IncludesAddonDescriptionDetailsAndSize()
     {
         var stream = JsonSerializer.Deserialize<AIOStream>("""
-            {"name":"[TB⚡] Torrentio\n2160p","description":"🎥 BluRay REMUX 🎞️ HEVC\n🎧 Atmos | TrueHD 🔊 7.1\n📦 65.9 GB (48.5 Mbps)\n📁 Movie.2019.2160p.mkv","behaviorHints":{"videoSize":65906273157}}
+            {"name":"[CDN⚡] StreamAddon\n2160p","description":"🎥 BluRay REMUX 🎞️ HEVC\n🎧 Atmos | TrueHD 🔊 7.1\n📦 65.9 GB (48.5 Mbps)\n📁 Movie.2019.2160p.mkv","behaviorHints":{"videoSize":65906273157}}
             """)!;
-        Assert.Equal("[TB⚡] Torrentio 2160p · 🎥 BluRay REMUX 🎞️ HEVC · 🎧 Atmos | TrueHD 🔊 7.1 · 📦 65.9 GB (48.5 Mbps)", stream.DisplayName);
+        Assert.Equal("[CDN⚡] StreamAddon 2160p · 🎥 BluRay REMUX 🎞️ HEVC · 🎧 Atmos | TrueHD 🔊 7.1 · 📦 65.9 GB (48.5 Mbps)", stream.DisplayName);
         Assert.Equal(65906273157, stream.BehaviorHints!.VideoSize);
         Assert.Equal("Addon · 61.4 GB", new AIOStream { Name = "Addon", BehaviorHints = new AIOBehaviorHints { VideoSize = 65906273157 } }.DisplayName);
         Assert.Equal("Legacy title", new AIOStream { Title = "Legacy title" }.DisplayName);

@@ -8,6 +8,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Globalization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Caching.Memory;
 
 namespace Jellyfin.Plugin.Mediarow.Services;
@@ -32,6 +33,8 @@ public sealed record ParentalRuleSet
     public bool CanBrowseVirtualMovies { get; init; } = true;
 
     public bool CanBrowseVirtualSeries { get; init; } = true;
+
+    public bool CanBrowseVirtualAnime { get; init; } = true;
 }
 
 /// <summary>
@@ -59,23 +62,28 @@ public readonly record struct UserAccessResult(UserSessionContext? Context, User
 public sealed class UserPermissionGuard
 {
     public const string UserIdClaim = "Jellyfin-UserId";
+    private const string VirtualFoldersRequestKey = "Mediarow.RequestVirtualFolders";
+    private const string SessionCacheRequestKey = "Mediarow.RequestUserSessions";
 
     private readonly IUserManager _userManager;
     private readonly ILibraryManager _libraryManager;
     private readonly ILocalizationManager _localization;
     private readonly DynamicItemCache _itemCache;
+    private readonly IHttpContextAccessor? _httpContextAccessor;
 
     public UserPermissionGuard(
         IUserManager userManager,
         ILibraryManager libraryManager,
         ILocalizationManager localization,
         DynamicItemCache itemCache,
-        IMemoryCache rulesCache)
+        IMemoryCache rulesCache,
+        IHttpContextAccessor? httpContextAccessor = null)
     {
         _userManager = userManager;
         _libraryManager = libraryManager;
         _localization = localization;
         _itemCache = itemCache;
+        _httpContextAccessor = httpContextAccessor;
     }
 
     public static bool TryGetCallerId(ClaimsPrincipal? principal, out Guid callerId)
@@ -139,9 +147,19 @@ public sealed class UserPermissionGuard
             (!target.HasPermission(PermissionKind.IsAdministrator) && !target.IsParentalScheduleAllowed()))
             return new UserAccessResult(null, UserAccessFailure.Forbidden);
 
-        return new UserAccessResult(
-            new UserSessionContext(callerId, target.Id, isAdministrator, BuildRules(target)),
-            UserAccessFailure.None);
+        var cacheKey = (callerId, target.Id, isAdministrator);
+        var requestSessions = GetRequestSessionCache();
+        if (requestSessions != null && requestSessions.TryGetValue(cacheKey, out var cachedSession))
+        {
+            return new UserAccessResult(cachedSession, UserAccessFailure.None);
+        }
+
+        var session = new UserSessionContext(callerId, target.Id, isAdministrator, BuildRules(target));
+        if (requestSessions != null)
+        {
+            requestSessions[cacheKey] = session;
+        }
+        return new UserAccessResult(session, UserAccessFailure.None);
     }
 
     public ParentalRuleSet BuildRules(User user)
@@ -149,18 +167,18 @@ public sealed class UserPermissionGuard
         bool allFolders = user.HasPermission(PermissionKind.EnableAllFolders);
         bool canMovies = allFolders;
         bool canSeries = allFolders;
+        bool canAnime = allFolders;
         if (!allFolders)
         {
             var config = MediarowPlugin.Instance?.Configuration ?? new PluginConfiguration();
             HashSet<Guid> enabledFolders = user.GetPreferenceValues<Guid>(PreferenceKind.EnabledFolders).ToHashSet();
-            string[] accessibleLocations = _libraryManager.GetVirtualFolders()
+            string[] accessibleLocations = GetVirtualFoldersForRequest()
                 .Where(folder => Guid.TryParse(folder.ItemId, out Guid id) && enabledFolders.Contains(id))
                 .SelectMany(folder => folder.Locations ?? Array.Empty<string>())
                 .ToArray();
             canMovies = config.EnablePersistence && CoversPath(accessibleLocations, config.GetPersistencePath("movies"));
-            canSeries = config.EnablePersistence &&
-                (CoversPath(accessibleLocations, config.GetPersistencePath("tv")) ||
-                 CoversPath(accessibleLocations, config.GetPersistencePath("anime")));
+            canSeries = config.EnablePersistence && CoversPath(accessibleLocations, config.GetPersistencePath("tv"));
+            canAnime = config.EnablePersistence && CoversPath(accessibleLocations, config.GetPersistencePath("anime"));
         }
 
         return new ParentalRuleSet
@@ -171,8 +189,46 @@ public sealed class UserPermissionGuard
             BlockedTags = CleanTags(user.GetPreference(PreferenceKind.BlockedTags)),
             AllowedTags = CleanTags(user.GetPreference(PreferenceKind.AllowedTags)),
             CanBrowseVirtualMovies = canMovies,
-            CanBrowseVirtualSeries = canSeries
+            CanBrowseVirtualSeries = canSeries,
+            CanBrowseVirtualAnime = canAnime
         };
+    }
+
+    private Dictionary<(Guid CallerId, Guid TargetId, bool IsAdmin), UserSessionContext>? GetRequestSessionCache()
+    {
+        var items = _httpContextAccessor?.HttpContext?.Items;
+        if (items == null)
+        {
+            return null;
+        }
+
+        if (items.TryGetValue(SessionCacheRequestKey, out var existing) &&
+            existing is Dictionary<(Guid CallerId, Guid TargetId, bool IsAdmin), UserSessionContext> map)
+        {
+            return map;
+        }
+
+        var created = new Dictionary<(Guid CallerId, Guid TargetId, bool IsAdmin), UserSessionContext>();
+        items[SessionCacheRequestKey] = created;
+        return created;
+    }
+
+    private IReadOnlyList<VirtualFolderInfo> GetVirtualFoldersForRequest()
+    {
+        var items = _httpContextAccessor?.HttpContext?.Items;
+        if (items != null && items.TryGetValue(VirtualFoldersRequestKey, out var existing) &&
+            existing is IReadOnlyList<VirtualFolderInfo> cached)
+        {
+            return cached;
+        }
+
+        IReadOnlyList<VirtualFolderInfo> folders = _libraryManager.GetVirtualFolders();
+        if (items != null)
+        {
+            items[VirtualFoldersRequestKey] = folders;
+        }
+
+        return folders;
     }
 
     /// <summary>
@@ -195,8 +251,11 @@ public sealed class UserPermissionGuard
             ratingSource = series;
         }
 
-        return IsVirtualItemAllowed(ratingSource, context.Rules, rating => _localization.GetRatingScore(rating, null)) &&
-            (ReferenceEquals(ratingSource, item) || IsVirtualItemAllowed(item, context.Rules, rating => _localization.GetRatingScore(rating, null)));
+        bool? childIsAnime = !ReferenceEquals(ratingSource, item) && MediarowService.IsAnime(ratingSource)
+            ? true
+            : null;
+        return IsVirtualItemAllowedCore(ratingSource, context.Rules, rating => _localization.GetRatingScore(rating, null), null) &&
+            (ReferenceEquals(ratingSource, item) || IsVirtualItemAllowedCore(item, context.Rules, rating => _localization.GetRatingScore(rating, null), childIsAnime));
     }
 
     public IReadOnlyList<BaseItemDto> FilterVisible(UserSessionContext context, IEnumerable<BaseItemDto> items) =>
@@ -209,10 +268,21 @@ public sealed class UserPermissionGuard
     public static bool IsVirtualItemAllowed(
         BaseItemDto item,
         ParentalRuleSet rules,
-        Func<string, ParentalRatingScore?> scoreRating)
+        Func<string, ParentalRatingScore?> scoreRating) =>
+        IsVirtualItemAllowedCore(item, rules, scoreRating, null);
+
+    private static bool IsVirtualItemAllowedCore(
+        BaseItemDto item,
+        ParentalRuleSet rules,
+        Func<string, ParentalRatingScore?> scoreRating,
+        bool? isAnimeOverride)
     {
         bool isMovie = item.Type is BaseItemKind.Movie;
-        if (isMovie ? !rules.CanBrowseVirtualMovies : !rules.CanBrowseVirtualSeries)
+        bool isAnime = !isMovie && (isAnimeOverride ?? MediarowService.IsAnime(item));
+        bool allowedCategory = isMovie
+            ? rules.CanBrowseVirtualMovies
+            : isAnime ? rules.CanBrowseVirtualAnime : rules.CanBrowseVirtualSeries;
+        if (!allowedCategory)
         {
             return false;
         }

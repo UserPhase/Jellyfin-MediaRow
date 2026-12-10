@@ -20,8 +20,23 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         // Register memory cache if not already registered
         services.AddMemoryCache();
 
-        // Register HttpClient for image proxying
+        // Register HttpClient and SSRF-hardened named clients for outbound proxying/relaying/probing
         services.AddHttpClient();
+        services.AddHttpClient(OutboundHttpSecurity.RelayClientName, client =>
+            {
+                client.Timeout = Timeout.InfiniteTimeSpan;
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateHardenedHandler());
+        services.AddHttpClient(OutboundHttpSecurity.ImageClientName, client =>
+            {
+                client.Timeout = Timeout.InfiniteTimeSpan;
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateHardenedHandler());
+        services.AddHttpClient(OutboundHttpSecurity.ProbeClientName, client =>
+            {
+                client.Timeout = Timeout.InfiniteTimeSpan;
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => OutboundHttpSecurity.CreateHardenedHandler());
 
         // Register HttpContextAccessor for accessing request context
         services.AddHttpContextAccessor();
@@ -40,6 +55,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<StremioCatalogProvider>();
 
         // Register caches and services
+        services.AddSingleton<BoundedImageCache>();
         services.AddSingleton<DynamicItemCache>();
         services.AddSingleton<UserPermissionGuard>();
         services.AddSingleton<SearchResultFactory>();

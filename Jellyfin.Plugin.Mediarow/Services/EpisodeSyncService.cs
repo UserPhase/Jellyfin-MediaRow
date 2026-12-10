@@ -265,7 +265,7 @@ public class EpisodeSyncService
     /// </summary>
     public async Task<EpisodeSyncSeriesResult?> SyncSeriesAsync(Series series, EpisodeSyncTrigger trigger, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrEmpty(series.Path) || !IsMediarowFolder(series.Path))
+        if (string.IsNullOrEmpty(series.Path) || !IsUnderPersistenceRoots(series.Path) || !IsMediarowFolder(series.Path))
         {
             return null;
         }
@@ -373,7 +373,7 @@ public class EpisodeSyncService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning("[EpisodeSync] {Name}: episode check failed ({ErrorType}: {Message})", series.Name, ex.GetType().Name, ex.Message);
+            _logger.LogWarning("[EpisodeSync] {Name}: episode check failed ({ErrorType})", series.Name, ex.GetType().Name);
             UpdateEntry(series, entry =>
             {
                 entry.Name = series.Name;
@@ -401,6 +401,34 @@ public class EpisodeSyncService
             _logger.LogWarning("[EpisodeSync] Could not queue a library scan ({ErrorType})", ex.GetType().Name);
             return false;
         }
+    }
+
+    private bool IsUnderPersistenceRoots(string seriesPath)
+    {
+        if (!Path.IsPathFullyQualified(seriesPath))
+        {
+            return false;
+        }
+
+        var config = Config;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var normalizedSeries = Path.TrimEndingDirectorySeparator(Path.GetFullPath(seriesPath));
+        foreach (var category in new[] { "tv", "anime" })
+        {
+            var root = config.GetPersistencePath(category);
+            if (!Path.IsPathFullyQualified(root))
+            {
+                continue;
+            }
+
+            var normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
+            if (normalizedSeries.StartsWith(normalizedRoot, comparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsMediarowFolder(string seriesPath)

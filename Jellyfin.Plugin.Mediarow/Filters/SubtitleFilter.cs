@@ -15,6 +15,7 @@ public class SubtitleFilter : IAsyncActionFilter, IOrderedFilter
     private readonly DynamicItemCache _itemCache;
     private readonly SubtitleService _subtitleService;
     private readonly ILogger<SubtitleFilter> _logger;
+    private readonly UserPermissionGuard? _guard;
 
     private static readonly HashSet<string> SubtitleActions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -25,11 +26,13 @@ public class SubtitleFilter : IAsyncActionFilter, IOrderedFilter
     public SubtitleFilter(
         DynamicItemCache itemCache,
         SubtitleService subtitleService,
-        ILogger<SubtitleFilter> logger)
+        ILogger<SubtitleFilter> logger,
+        UserPermissionGuard? guard = null)
     {
         _itemCache = itemCache;
         _subtitleService = subtitleService;
         _logger = logger;
+        _guard = guard;
     }
 
     // Run before other filters
@@ -37,6 +40,12 @@ public class SubtitleFilter : IAsyncActionFilter, IOrderedFilter
 
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
+        if (MediarowPlugin.Instance?.Configuration is { Enabled: false })
+        {
+            await next();
+            return;
+        }
+
         var controllerName = (context.ActionDescriptor as ControllerActionDescriptor)?.ControllerName;
         var actionName = (context.ActionDescriptor as ControllerActionDescriptor)?.ActionName;
 
@@ -60,10 +69,21 @@ public class SubtitleFilter : IAsyncActionFilter, IOrderedFilter
         }
 
         // Check if this is a dynamic item
-        if (!_itemCache.HasItem(itemId))
+        var cachedItem = _itemCache.GetItem(itemId);
+        if (cachedItem == null)
         {
             await next();
             return;
+        }
+
+        if (_guard != null && context.HttpContext.User.Identity?.IsAuthenticated == true)
+        {
+            var access = _guard.Resolve(context.HttpContext.User);
+            if (!access.Succeeded || !_guard.CanView(access.Context!, cachedItem))
+            {
+                context.Result = new NotFoundResult();
+                return;
+            }
         }
 
         // Get subtitle index (try both "routeIndex" and "index" parameter names)
@@ -91,7 +111,7 @@ public class SubtitleFilter : IAsyncActionFilter, IOrderedFilter
 
         // Get cached subtitles
         var subtitles = _itemCache.GetSubtitles(itemId);
-        if (subtitles == null || subtitleIndex >= subtitles.Count)
+        if (subtitles == null || subtitleIndex < 0 || subtitleIndex >= subtitles.Count)
         {
             _logger.LogWarning("[Mediarow] SubtitleFilter: No subtitle at index {Index} for item {ItemId}", subtitleIndex, itemId);
             context.Result = new NotFoundResult();
@@ -113,6 +133,7 @@ public class SubtitleFilter : IAsyncActionFilter, IOrderedFilter
             subtitle.LanguageCode, itemId, format, content.Length);
 
         // Return appropriate format based on request
+        context.HttpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
         if (format == "js")
         {
             // Convert WebVTT to TrackEvents JSON for custom rendering

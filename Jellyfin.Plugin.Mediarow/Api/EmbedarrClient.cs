@@ -60,7 +60,7 @@ public class EmbedarrClient : IEmbedarrClient
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Embedarr is not available");
+            _logger.LogDebug("[Mediarow] Embedarr is not available ({ErrorType})", ex.GetType().Name);
             return false;
         }
     }
@@ -90,12 +90,11 @@ public class EmbedarrClient : IEmbedarrClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogError("[Mediarow] Embedarr request failed: {StatusCode} - {Error}", response.StatusCode, errorContent);
+                _logger.LogError("[Mediarow] Embedarr movie request failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return new EmbedarrResponse
                 {
                     Success = false,
-                    Error = $"HTTP {response.StatusCode}: {errorContent}"
+                    Error = $"Embedarr request failed (HTTP {(int)response.StatusCode})."
                 };
             }
 
@@ -105,11 +104,11 @@ public class EmbedarrClient : IEmbedarrClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[Mediarow] Error calling Embedarr for movie: {Id}", id);
+            _logger.LogError("[Mediarow] Error calling Embedarr for movie {Id} ({ErrorType})", id, ex.GetType().Name);
             return new EmbedarrResponse
             {
                 Success = false,
-                Error = ex.Message
+                Error = $"Embedarr request failed ({ex.GetType().Name})."
             };
         }
     }
@@ -139,12 +138,11 @@ public class EmbedarrClient : IEmbedarrClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogError("[Mediarow] Embedarr request failed: {StatusCode} - {Error}", response.StatusCode, errorContent);
+                _logger.LogError("[Mediarow] Embedarr TV series request failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return new EmbedarrResponse
                 {
                     Success = false,
-                    Error = $"HTTP {response.StatusCode}: {errorContent}"
+                    Error = $"Embedarr request failed (HTTP {(int)response.StatusCode})."
                 };
             }
 
@@ -154,11 +152,11 @@ public class EmbedarrClient : IEmbedarrClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[Mediarow] Error calling Embedarr for TV series: {Id}", id);
+            _logger.LogError("[Mediarow] Error calling Embedarr for TV series {Id} ({ErrorType})", id, ex.GetType().Name);
             return new EmbedarrResponse
             {
                 Success = false,
-                Error = ex.Message
+                Error = $"Embedarr request failed ({ex.GetType().Name})."
             };
         }
     }
@@ -188,12 +186,11 @@ public class EmbedarrClient : IEmbedarrClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogError("[Mediarow] Embedarr request failed: {StatusCode} - {Error}", response.StatusCode, errorContent);
+                _logger.LogError("[Mediarow] Embedarr anime request failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return new EmbedarrResponse
                 {
                     Success = false,
-                    Error = $"HTTP {response.StatusCode}: {errorContent}"
+                    Error = $"Embedarr request failed (HTTP {(int)response.StatusCode})."
                 };
             }
 
@@ -203,11 +200,11 @@ public class EmbedarrClient : IEmbedarrClient
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[Mediarow] Error calling Embedarr for anime: {Id}", id);
+            _logger.LogError("[Mediarow] Error calling Embedarr for anime {Id} ({ErrorType})", id, ex.GetType().Name);
             return new EmbedarrResponse
             {
                 Success = false,
-                Error = ex.Message
+                Error = $"Embedarr request failed ({ex.GetType().Name})."
             };
         }
     }
@@ -231,18 +228,17 @@ public class EmbedarrClient : IEmbedarrClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogError("[Mediarow] Embedarr URL request failed: {StatusCode} - {Error}", response.StatusCode, errorContent);
+                _logger.LogError("[Mediarow] Embedarr movie URL request failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return null;
             }
 
             var result = await response.Content.ReadFromJsonAsync<EmbedarrUrlResponse>(cancellationToken);
-            _logger.LogDebug("[Mediarow] Got stream URL for movie {ImdbId}: {Url}", imdbId, result?.Url);
+            _logger.LogDebug("[Mediarow] Got stream URL for movie {ImdbId} (hasUrl={HasUrl})", imdbId, !string.IsNullOrEmpty(result?.Url));
             return result;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[Mediarow] Error getting stream URL for movie: {ImdbId}", imdbId);
+            _logger.LogError("[Mediarow] Error getting stream URL for movie {ImdbId} ({ErrorType})", imdbId, ex.GetType().Name);
             return null;
         }
     }
@@ -266,18 +262,19 @@ public class EmbedarrClient : IEmbedarrClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogError("[Mediarow] Embedarr URL request failed: {StatusCode} - {Error}", response.StatusCode, errorContent);
+                _logger.LogError("[Mediarow] Embedarr TV URL request failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return null;
             }
 
             var result = await response.Content.ReadFromJsonAsync<EmbedarrUrlResponse>(cancellationToken);
-            _logger.LogDebug("[Mediarow] Got stream URL for TV {ImdbId} S{Season}E{Episode}: {Url}", imdbId, season, episode, result?.Url);
+            _logger.LogDebug("[Mediarow] Got stream URL for TV {ImdbId} S{Season}E{Episode} (hasUrl={HasUrl})",
+                imdbId, season, episode, !string.IsNullOrEmpty(result?.Url));
             return result;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[Mediarow] Error getting stream URL for TV: {ImdbId} S{Season}E{Episode}", imdbId, season, episode);
+            _logger.LogError("[Mediarow] Error getting stream URL for TV {ImdbId} S{Season}E{Episode} ({ErrorType})",
+                imdbId, season, episode, ex.GetType().Name);
             return null;
         }
     }
@@ -301,18 +298,19 @@ public class EmbedarrClient : IEmbedarrClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var errorContent = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogError("[Mediarow] Embedarr URL request failed: {StatusCode} - {Error}", response.StatusCode, errorContent);
+                _logger.LogError("[Mediarow] Embedarr anime URL request failed with HTTP {StatusCode}", (int)response.StatusCode);
                 return null;
             }
 
             var result = await response.Content.ReadFromJsonAsync<EmbedarrUrlResponse>(cancellationToken);
-            _logger.LogDebug("[Mediarow] Got stream URL for anime {Id} E{Episode}: {Url}", id, episode, result?.Url);
+            _logger.LogDebug("[Mediarow] Got stream URL for anime {Id} E{Episode} (hasUrl={HasUrl})",
+                id, episode, !string.IsNullOrEmpty(result?.Url));
             return result;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[Mediarow] Error getting stream URL for anime: {Id} E{Episode}", id, episode);
+            _logger.LogError("[Mediarow] Error getting stream URL for anime {Id} E{Episode} ({ErrorType})",
+                id, episode, ex.GetType().Name);
             return null;
         }
     }

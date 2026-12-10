@@ -42,7 +42,7 @@
       #mediarowConfigPage .languageList { list-style: none; margin: .4em 0 .7em; padding: 0; counter-reset: priority; }
       #mediarowConfigPage .languageList:empty::before { content: attr(data-empty); display: block; padding: 1em; text-align: center; font-style: italic; opacity: .6; font-size: .88em; border: 1px dashed rgba(128, 128, 128, .4); border-radius: .4em; }
       #mediarowConfigPage .languageItem { display: flex; align-items: center; gap: .4em; padding: .35em .4em .35em .7em; margin: .3em 0; background: rgba(128, 128, 128, .08); border: 1px solid rgba(128, 128, 128, .25); border-left: 3px solid #00a4dc; border-radius: .4em; counter-increment: priority; }
-      #mediarowConfigPage .languageItem::before { content: counter(priority); min-width: 1.3em; font-weight: 700; color: #00a4dc; }
+      #mediarowConfigPage ol > .languageItem::before { content: counter(priority); min-width: 1.3em; font-weight: 700; color: #00a4dc; }
       #mediarowConfigPage .languageItem span { flex: 1; }
       #mediarowConfigPage .languageItem button { margin: 0; padding: .25em .6em; min-width: 0; font-size: .85em; }
       #mediarowConfigPage .languageAdd { display: flex; gap: .5em; align-items: center; }
@@ -254,7 +254,7 @@
                     <p class="sectionLead">The Stremio addon used for search, catalogs and item details.</p>
                     <div class="inputContainer">
                       <label class="inputLabel inputLabelUnfocused" for="txtStremioCatalogUrl">Addon URL:</label>
-                      <input type="text" id="txtStremioCatalogUrl" class="emby-input" placeholder="https://v3-cinemeta.strem.io" />
+                      <input type="text" id="txtStremioCatalogUrl" class="emby-input" autocomplete="off" spellcheck="false" placeholder="https://v3-cinemeta.strem.io" />
                       <div class="fieldDescription">
                         Base URL for the Stremio addon (without /manifest.json).
                         <br>
@@ -283,7 +283,7 @@
                         <input type="password" id="txtTvdbApiKey" class="emby-input" />
                         <div class="fieldDescription">
                           API key for TVDB (used for TV shows and anime). Get one at
-                          <a href="https://thetvdb.com/api-information" target="_blank">thetvdb.com</a>
+                          <a href="https://thetvdb.com/api-information" target="_blank" rel="noopener noreferrer">thetvdb.com</a>
                           .
                         </div>
                       </div>
@@ -292,7 +292,7 @@
                         <input type="password" id="txtTmdbApiKey" class="emby-input" />
                         <div class="fieldDescription">
                           API key for TMDB (used for movies). Get one at
-                          <a href="https://www.themoviedb.org/settings/api" target="_blank">themoviedb.org</a>
+                          <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org</a>
                           .
                         </div>
                       </div>
@@ -359,31 +359,40 @@
                   </div>
                   <div class="verticalSection" id="aiostreamsSettings" style="display: none;">
                     <h3 class="sectionTitle">AIOStreams Settings</h3>
-                    <p class="sectionLead">Your AIOStreams instance and how its results are picked.</p>
+                    <p class="sectionLead">Selecting AIOStreams turns on <strong>Library integration</strong> for playback through small <code>.strm</code> files.</p>
                     <div class="inputContainer">
                       <label class="inputLabel inputLabelUnfocused" for="txtAIOStreamsUrl">AIOStreams Addon URL:</label>
-                      <input type="text" id="txtAIOStreamsUrl" class="emby-input" placeholder="https://aiostreams.elfhosted.com/E2_xxxxx" />
+                      <div style="display: flex; align-items: center;">
+                        <input type="password" id="txtAIOStreamsUrl" class="emby-input" autocomplete="off" spellcheck="false" placeholder="https://your-aiostreams-instance.example/E2_xxxxx" style="flex: 1 1 auto;" />
+                        <button type="button" id="btnToggleAIOStreamsUrl" class="emby-button" aria-pressed="false" style="margin-left: 0.5em; flex-shrink: 0;">Show</button>
+                      </div>
                       <div class="fieldDescription">
                         Your full AIOStreams addon URL including the encrypted configuration.
                         <br>
-                        Enable library integration and automatic library scanning below. Set the Movies and Series paths, then add those exact folders as Jellyfin libraries. Selected titles are saved as small STRM/metadata files, not downloaded videos. Jellyfin probes the chosen stream for audio, subtitles, and transcoding.
+                        Under <strong>Library &amp; cleanup</strong>, check that automatic scanning is on. Set the Movies and Series paths, then add those exact folders as Jellyfin libraries.
                         <br>
-                        Get yours from:
-                        <ul style="margin: 0.5em 0 0 1.5em; padding: 0;">
-                          <li><strong>Self-hosted:</strong> Your AIOStreams instance configuration page</li>
-                          <li><strong>ElfHosted:</strong> <a href="https://elfhosted.com/app/aiostreams/" target="_blank">elfhosted.com/app/aiostreams</a></li>
-                        </ul>
+                        Paste the addon URL from your self-hosted or hosted AIOStreams configuration page.
                       </div>
                     </div>
                     <div class="mrNotice">
                       <h4 style="margin: 0 0 0.5em 0; color: #00a4dc;">How it works</h4>
-                      <p style="margin: 0; color: #999; font-size: 0.9em;"> AIOStreams is a Stremio addon aggregator that handles stream discovery and delivery.<br> Configure your sources (debrid services, torrent indexers, NZB via NZBDav) in AIOStreams,<br> then paste your addon URL here. The plugin will query AIOStreams for available streams<br> when you play content. </p>
+                      <p style="margin: 0; color: #999; font-size: 0.9em;"> AIOStreams is a Stremio addon aggregator that handles stream discovery and delivery.<br> Configure your HTTP stream sources in AIOStreams,<br> then paste your addon URL here. The plugin will query AIOStreams for available streams<br> when you play content. </p>
                     </div>
 
+                    <div class="inputContainer">
+                      <label class="inputLabel inputLabelUnfocused" for="txtAioStreamsLookupTimeoutMs">Addon lookup timeout (ms)</label>
+                      <input type="number" id="txtAioStreamsLookupTimeoutMs" class="emby-input" min="100" max="30000" value="8000" />
+                      <div class="fieldDescription">Total time allowed for the addon to return a stream list, including any retry.</div>
+                    </div>
+                    <div class="inputContainer">
+                      <label class="inputLabel inputLabelUnfocused" for="txtAioStreamsProbeTimeoutMs">Selected file probe timeout (ms)</label>
+                      <input type="number" id="txtAioStreamsProbeTimeoutMs" class="emby-input" min="1000" max="30000" value="10000" />
+                      <div class="fieldDescription">Time allowed to read the video and audio track information for a candidate before trying recovery.</div>
+                    </div>
                     <div class="checkboxContainer checkboxContainer-withDescription">
                       <label> <input is="emby-checkbox" type="checkbox" id="chkEnableStreamRecovery" /> <span>Recover expired streams</span> </label>
                       <div class="fieldDescription">
-                        Streams play through this server, so when a debrid link expires (for example after a long pause) or a host briefly fails, Mediarow fetches a fresh link for the same file and playback continues. Turn off to let clients stream straight from the debrid host (less server bandwidth, but an expired link stops playback until the title is reopened).
+                        Streams play through this server, so when a signed upstream link expires (for example after a long pause) or a host briefly fails, Mediarow fetches a fresh link for the same file and playback continues. Turn off to let clients stream straight from the upstream host (less server bandwidth, but an expired link stops playback until the title is reopened).
                       </div>
                     </div>
                     <div class="checkboxContainer checkboxContainer-withDescription" style="display: none;">
@@ -628,21 +637,21 @@
                 <div id="persistenceSettings" style="display: none;">
                   <div class="inputContainer">
                     <label class="inputLabel inputLabelUnfocused" for="txtMoviesLibraryPath">Movies path:</label>
-                    <input type="text" id="txtMoviesLibraryPath" class="emby-input" placeholder="/mediarow/movies" />
+                    <input type="text" id="txtMoviesLibraryPath" class="emby-input" placeholder="/media/mediarow/movies or C:\Mediarow\movies" />
                     <div class="fieldDescription">
                       Exact folder for generated movies. Add this same folder as a Movies library in Jellyfin.
                     </div>
                   </div>
                   <div class="inputContainer">
                     <label class="inputLabel inputLabelUnfocused" for="txtSeriesLibraryPath">Series path:</label>
-                    <input type="text" id="txtSeriesLibraryPath" class="emby-input" placeholder="/mediarow/tv" />
+                    <input type="text" id="txtSeriesLibraryPath" class="emby-input" placeholder="/media/mediarow/tv or C:\Mediarow\tv" />
                     <div class="fieldDescription">
                       Exact folder for generated series. Add this same folder as a Shows library.
                     </div>
                   </div>
                   <div class="inputContainer">
                     <label class="inputLabel inputLabelUnfocused" for="txtAnimeLibraryPath">Anime path:</label>
-                    <input type="text" id="txtAnimeLibraryPath" class="emby-input" placeholder="/mediarow/anime" />
+                    <input type="text" id="txtAnimeLibraryPath" class="emby-input" placeholder="/media/mediarow/anime or C:\Mediarow\anime" />
                     <div class="fieldDescription">
                       Exact folder for anime series. Add this same folder as a Shows library if using anime.
                     </div>
@@ -651,9 +660,9 @@
                     <h4 style="margin: 0 0 0.5em 0; color: #00a4dc;">Required Jellyfin Libraries</h4>
                     <p style="margin: 0 0 0.5em 0; color: #999; font-size: 0.9em;"> Add these folders as Jellyfin libraries (Dashboard → Libraries → Add): </p>
                     <ul id="libraryPathsList" style="margin: 0; padding-left: 1.5em; color: #ccc; font-family: monospace; font-size: 0.9em;">
-                      <li><strong>Movies:</strong> <span id="moviesPath">/mediarow/movies</span></li>
-                      <li><strong>TV Shows:</strong> <span id="showsPath">/mediarow/tv</span></li>
-                      <li><strong>Anime:</strong> <span id="animePath">/mediarow/anime</span></li>
+                      <li><strong>Movies:</strong> <span id="moviesPath">Not configured</span></li>
+                      <li><strong>TV Shows:</strong> <span id="showsPath">Not configured</span></li>
+                      <li><strong>Anime:</strong> <span id="animePath">Not configured</span></li>
                     </ul>
                     <p style="margin: 0.5em 0 0 0; color: #888; font-size: 0.85em;"> These are exact paths: Mediarow does not append movies/tv/anime to them. Use absolute folders writable by the server (container paths when using Docker). Changing paths does not move existing items. </p>
                   </div>
@@ -720,18 +729,157 @@
                 <span class="mrSectionNumber" aria-hidden="true">04</span>
                 <div>
                   <h2 id="mrLanguageTitle" tabindex="-1">Language & subtitles</h2>
-                  <p>Set audio and subtitle preferences for each user, with optional per-series choices.</p>
+                  <p>Manage playback languages, catalog translations, and subtitle downloads.</p>
                 </div>
               </div>
-              <div class="mrCard" id="originalLanguageSettings">
-                <h3>Original language</h3>
-<div class="checkboxContainer checkboxContainer-withDescription">
-                      <label> <input is="emby-checkbox" type="checkbox" id="chkPreferOriginalLanguageStreams" /> <span>Prefer original language</span> </label>
-                      <div class="fieldDescription">
-                        Moves AIOStreams results in the title's original language (for example English for Smallville) to the top, so they play by default, and selects the original-language audio track in multi-audio releases. Results tagged only with other languages (such as a Russian dub) move to the bottom. Unlabeled results keep their order.
+              <div class="mrCard">
+                <h3>Playback language settings</h3>
+                <div class="selectContainer">
+                  <label class="selectLabel" for="selPlaybackLanguageScope">Who uses these settings?</label>
+                  <select is="emby-select" id="selPlaybackLanguageScope" class="emby-select-withcolor emby-select" aria-describedby="playbackLanguageScopeDescription">
+                    <option value="Everyone">Same settings for everyone</option>
+                    <option value="PerUser">Set preferences per user</option>
+                  </select>
+                  <div class="fieldDescription" id="playbackLanguageScopeDescription"></div>
+                </div>
+              </div>
+              <div id="languageUserCard" class="mrCard">
+                <h3>Choose a user</h3>
+                <div class="selectContainer">
+                  <label class="selectLabel" for="selLanguageUser">User</label>
+                  <select is="emby-select" id="selLanguageUser" class="emby-select-withcolor emby-select">
+                  </select>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                  <label> <input is="emby-checkbox" type="checkbox" id="chkLanguageUserEnabled" /> <span>Enable language preferences for this user</span> </label>
+                  <div class="fieldDescription">
+                    When disabled, this account uses Jellyfin's playback settings.
+                  </div>
+                </div>
+                <div class="languageUserSummary" id="languageUserSummary" aria-label="Overview of all users">
+                </div>
+              </div>
+              <div id="languageUserSettings">
+                <div class="verticalSection">
+                  <h3 class="sectionTitle" id="playbackLanguagePreferencesTitle">Audio and subtitle preferences</h3>
+                  <p class="sectionLead">Applies to library videos and Mediarow streams. You can still change tracks during playback.</p>
+                  <div class="languageColumns">
+                    <div class="languagePanel">
+                      <h4 class="columnTitle">Audio</h4>
+                      <div class="panelStep">
+                        <label class="panelStepLabel" for="selAudioMode"><b>1</b> Which audio track?</label>
+                        <select is="emby-select" id="selAudioMode" class="emby-select-withcolor emby-select">
+                          <option value="original">The original language</option>
+                          <option value="specific">A specific language</option>
+                          <option value="default">Jellyfin default</option>
+                        </select>
+                        <div class="panelHint" id="audioModeDescription">
+                        </div>
+                      </div>
+                      <div class="panelStep" id="audioLanguageBlock">
+                        <div class="panelStepLabel">
+                          <b>
+                            2
+                          </b>
+                          <span id="audioListLabel">Languages</span>
+                        </div>
+                        <ol class="languageList" id="audioLanguageList" data-empty="None yet. Add one below.">
+                        </ol>
+                        <div class="languageAdd">
+                          <select is="emby-select" id="selAudioLanguageAdd" class="emby-select-withcolor emby-select" aria-label="Audio language to add">
+                          </select>
+                          <button is="emby-button" type="button" id="btnAddAudioLanguage" class="raised button-submit emby-button">
+                            + Add
+                          </button>
+                        </div>
                       </div>
                     </div>
-                <p class="fieldDescription">This is the default for AIOStreams playback. Enabled per-user language preferences below take priority.</p>
+                    <div class="languagePanel">
+                      <h4 class="columnTitle">Subtitles</h4>
+                      <div class="panelStep">
+                        <label class="panelStepLabel" for="selSubtitleMode"><b>1</b> When to show subtitles?</label>
+                        <select is="emby-select" id="selSubtitleMode" class="emby-select-withcolor emby-select">
+                          <option value="WhenNeeded">When I don't understand the audio</option>
+                          <option value="Always">Always</option>
+                          <option value="ForcedOnly">Forced only (signs and foreign dialogue)</option>
+                          <option value="Off">Never</option>
+                          <option value="Default">Jellyfin default</option>
+                        </select>
+                        <div class="panelHint" id="subtitleModeDescription">
+                        </div>
+                      </div>
+                      <div class="panelStep" id="understoodAudioLanguageBlock">
+                        <label class="panelStepLabel" for="selUnderstoodAudioLanguageAdd" id="understoodAudioLanguageLabel">Languages I understand</label>
+                        <ul class="languageList" id="understoodAudioLanguageList" aria-labelledby="understoodAudioLanguageLabel" data-empty="With no languages added, Mediarow uses these subtitle priorities.">
+                        </ul>
+                        <div class="languageAdd">
+                          <select is="emby-select" id="selUnderstoodAudioLanguageAdd" class="emby-select-withcolor emby-select">
+                          </select>
+                          <button is="emby-button" type="button" id="btnAddUnderstoodAudioLanguage" class="raised button-submit emby-button">+ Add</button>
+                        </div>
+                      </div>
+                      <div class="panelStep" id="subtitleLanguageBlock">
+                        <div class="panelStepLabel">
+                          <b>
+                            2
+                          </b>
+                          Subtitle languages, in order
+                        </div>
+                        <ol class="languageList" id="subtitleLanguageList" data-empty="None yet. Add one below.">
+                        </ol>
+                        <div class="languageAdd">
+                          <select is="emby-select" id="selSubtitleLanguageAdd" class="emby-select-withcolor emby-select" aria-label="Subtitle language to add">
+                          </select>
+                          <button is="emby-button" type="button" id="btnAddSubtitleLanguage" class="raised button-submit emby-button">
+                            + Add
+                          </button>
+                        </div>
+                      </div>
+                      <div class="panelStep panelOptions" id="subtitleOptionsBlock">
+                        <div class="panelStepLabel">
+                          <b>
+                            3
+                          </b>
+                          Options
+                        </div>
+                        <label class="panelOption" id="preferNonForcedContainer"> <input is="emby-checkbox" type="checkbox" id="chkLanguagePreferNonForced" /> <span>Prefer full subtitles over forced ones</span> </label>
+                        <label class="panelOption" id="forcedWhenAudioMatchesContainer"> <input is="emby-checkbox" type="checkbox" id="chkLanguageForcedWhenAudioMatches" /> <span>If I understand the audio, still show forced subtitles</span> </label>
+                      </div>
+                    </div>
+                  </div>
+                  <p class="panelFootnote">Audio preferences also affect the order of AIOStreams results.</p>
+                </div>
+                <div class="verticalSection" id="languageSeriesOverrides">
+                  <h3 class="sectionTitle">Series Overrides</h3>
+                  <p class="sectionLead">Override the settings above for specific series. Leave a field empty to keep this user's setting.</p>
+                  <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label> <input is="emby-checkbox" type="checkbox" id="chkRememberSeriesChoices" /> <span>Remember my track changes per series</span> </label>
+                    <div class="fieldDescription">
+                      When this user switches audio or subtitles during an episode, the choice is saved here for that series, so the next episodes start with the same tracks. Marked as
+                      <span class="learnedBadge">Remembered</span>
+                      .
+                    </div>
+                  </div>
+                  <div class="inputContainer" style="margin-bottom: .4em;">
+                    <input type="search" id="txtLanguageSeriesSearch" class="emby-input" placeholder="🔍 Search for a series to add..." aria-label="Search for a series to add" autocomplete="off" />
+                  </div>
+                  <div class="seriesResults" id="languageSeriesResults">
+                  </div>
+                  <div class="seriesOverrideList" id="seriesOverrideList" data-empty="No series overrides. Use the search above to add one, or change tracks during an episode.">
+                  </div>
+                </div>
+              </div>
+              <div class="mrCard">
+                <h3>Playback correction</h3>
+                <p class="sectionLead">Applies whenever Mediarow chooses tracks for playback.</p>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                  <label> <input is="emby-checkbox" type="checkbox" id="chkCorrectTracksAfterPlaybackStart" /> <span>Correct tracks after playback starts</span> </label>
+                  <div class="fieldDescription">
+                    For apps that ignore the server's track choice: about 1.5 seconds after playback starts, Mediarow switches to the preferred track, but only if a different one is playing. Adapted from
+                    <a href="https://github.com/Hightmar/jellyfin-langage-failover" target="_blank" rel="noopener">Language Failover</a>
+                    by Hightmar (MIT); you don't need both.
+                  </div>
+                </div>
               </div>
               <div class="mrGrid">
                 <div class="mrCard">
@@ -740,8 +888,8 @@
                   <div class="inputContainer">
                     <label class="inputLabel inputLabelUnfocused" for="selLanguageMode">Language Mode:</label>
                     <select is="emby-select" id="selLanguageMode" class="emby-select">
-                      <option value="Default">Default (Original Language)</option>
-                      <option value="Override">Override (Force Specific Language)</option>
+                      <option value="Default">Original titles and descriptions</option>
+                      <option value="Override">Request translated titles and descriptions</option>
                     </select>
                     <div class="fieldDescription">
                       Default: Use original titles/descriptions from TVDB/TMDB.
@@ -795,7 +943,7 @@
                       <input type="password" id="txtOpenSubtitlesApiKey" class="emby-input" />
                       <div class="fieldDescription">
                         API key from
-                        <a href="https://www.opensubtitles.com/consumers" target="_blank">opensubtitles.com</a>
+                        <a href="https://www.opensubtitles.com/consumers" target="_blank" rel="noopener noreferrer">opensubtitles.com</a>
                         . Required for subtitle fetching.
                       </div>
                     </div>
@@ -815,146 +963,28 @@
                     </div>
                     <div class="inputContainer">
                       <label class="inputLabel inputLabelUnfocused" for="txtSubtitleCachePath">Subtitle Cache Path:</label>
-                      <input type="text" id="txtSubtitleCachePath" class="emby-input" placeholder="/tmp/jellyfin-mediarow-subtitles" />
+                      <input type="text" id="txtSubtitleCachePath" class="emby-input" placeholder="Leave blank for Jellyfin cache folder" />
                       <div class="fieldDescription">
-                        Directory where downloaded subtitle files are cached.
+                        Optional directory where downloaded subtitle files are cached. Leave blank to use Jellyfin's private cache folder.
+                      </div>
+                    </div>
+                    <div class="inputContainer">
+                      <label class="inputLabel inputLabelUnfocused" for="txtOpenSubtitlesUsername">OpenSubtitles Username (optional):</label>
+                      <input type="text" id="txtOpenSubtitlesUsername" class="emby-input" autocomplete="off" />
+                    </div>
+                    <div class="inputContainer">
+                      <label class="inputLabel inputLabelUnfocused" for="txtOpenSubtitlesPassword">OpenSubtitles Password (optional):</label>
+                      <input type="password" id="txtOpenSubtitlesPassword" class="emby-input" autocomplete="new-password" />
+                      <div class="fieldDescription">
+                        Mediarow's own OpenSubtitles account credentials for authenticated downloads.
                       </div>
                     </div>
                     <div class="checkboxContainer checkboxContainer-withDescription">
-                      <label> <input is="emby-checkbox" type="checkbox" id="chkUseJellyfinOSCredentials" /> <span>Use Jellyfin OpenSubtitles Plugin Credentials</span> </label>
+                      <label> <input is="emby-checkbox" type="checkbox" id="chkUseJellyfinOSCredentials" /> <span>Use Jellyfin OpenSubtitles Plugin Credentials (opt-in)</span> </label>
                       <div class="fieldDescription">
-                        If enabled, will attempt to read credentials from the Jellyfin OpenSubtitles plugin for authentication.
+                        Disabled by default. Only if checked and the fields above are empty will Mediarow read Username/Password from Jellyfin.Plugin.OpenSubtitles.xml on disk.
                       </div>
                     </div>
-                  </div>
-                </div>
-              </div>
-              <div id="languageUserCard" class="mrCard">
-                <h3>Choose a user</h3>
-                <p class="sectionLead"> Select the user whose audio and subtitle preferences you want to configure. Every user has their own settings. Tracks are chosen before playback starts (library videos and Mediarow streams alike), and a track picked by hand always wins. </p>
-                <div class="selectContainer">
-                  <label class="selectLabel" for="selLanguageUser">User</label>
-                  <select is="emby-select" id="selLanguageUser" class="emby-select-withcolor emby-select">
-                  </select>
-                </div>
-                <div class="checkboxContainer checkboxContainer-withDescription">
-                  <label> <input is="emby-checkbox" type="checkbox" id="chkLanguageUserEnabled" /> <span>Enable language preferences for this user</span> </label>
-                  <div class="fieldDescription">
-                    Off: Jellyfin's own track choice (and the global "Prefer original language" option for AIOStreams).
-                  </div>
-                </div>
-                <div class="languageUserSummary" id="languageUserSummary" aria-label="Overview of all users">
-                </div>
-              </div>
-              <div id="languageUserSettings">
-                <div class="verticalSection">
-                  <h3 class="sectionTitle">Language Priorities</h3>
-                  <p class="sectionLead">Choose what this user hears and reads. Picking a track by hand during playback always wins.</p>
-                  <div class="languageColumns">
-                    <div class="languagePanel">
-                      <h4 class="columnTitle">Audio</h4>
-                      <div class="panelStep">
-                        <label class="panelStepLabel" for="selAudioMode"><b>1</b> Which audio track?</label>
-                        <select is="emby-select" id="selAudioMode" class="emby-select-withcolor emby-select">
-                          <option value="original">The original language</option>
-                          <option value="specific">A specific language</option>
-                          <option value="default">Jellyfin default</option>
-                        </select>
-                        <div class="panelHint" id="audioModeDescription">
-                        </div>
-                      </div>
-                      <div class="panelStep" id="audioLanguageBlock">
-                        <div class="panelStepLabel">
-                          <b>
-                            2
-                          </b>
-                          <span id="audioListLabel">Languages</span>
-                        </div>
-                        <ol class="languageList" id="audioLanguageList" data-empty="None yet. Add one below.">
-                        </ol>
-                        <div class="languageAdd">
-                          <select is="emby-select" id="selAudioLanguageAdd" class="emby-select-withcolor emby-select" aria-label="Audio language to add">
-                          </select>
-                          <button is="emby-button" type="button" id="btnAddAudioLanguage" class="raised button-submit emby-button">
-                            + Add
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                    <div class="languagePanel">
-                      <h4 class="columnTitle">Subtitles</h4>
-                      <div class="panelStep">
-                        <label class="panelStepLabel" for="selSubtitleMode"><b>1</b> When to show subtitles?</label>
-                        <select is="emby-select" id="selSubtitleMode" class="emby-select-withcolor emby-select">
-                          <option value="WhenNeeded">When I don't understand the audio</option>
-                          <option value="Always">Always</option>
-                          <option value="ForcedOnly">Forced only (signs and foreign dialogue)</option>
-                          <option value="Off">Never</option>
-                          <option value="Default">Jellyfin default</option>
-                        </select>
-                        <div class="panelHint" id="subtitleModeDescription">
-                        </div>
-                      </div>
-                      <div class="panelStep" id="subtitleLanguageBlock">
-                        <div class="panelStepLabel">
-                          <b>
-                            2
-                          </b>
-                          Languages, in order
-                        </div>
-                        <ol class="languageList" id="subtitleLanguageList" data-empty="None yet. Add one below.">
-                        </ol>
-                        <div class="languageAdd">
-                          <select is="emby-select" id="selSubtitleLanguageAdd" class="emby-select-withcolor emby-select" aria-label="Subtitle language to add">
-                          </select>
-                          <button is="emby-button" type="button" id="btnAddSubtitleLanguage" class="raised button-submit emby-button">
-                            + Add
-                          </button>
-                        </div>
-                      </div>
-                      <div class="panelStep panelOptions" id="subtitleOptionsBlock">
-                        <div class="panelStepLabel">
-                          <b>
-                            3
-                          </b>
-                          Options
-                        </div>
-                        <label class="panelOption" id="preferNonForcedContainer"> <input is="emby-checkbox" type="checkbox" id="chkLanguagePreferNonForced" /> <span>Prefer full subtitles over forced ones</span> </label>
-                        <label class="panelOption" id="forcedWhenAudioMatchesContainer"> <input is="emby-checkbox" type="checkbox" id="chkLanguageForcedWhenAudioMatches" /> <span>If I understand the audio, still show forced subtitles</span> </label>
-                      </div>
-                    </div>
-                  </div>
-                  <p class="panelFootnote">AIOStreams results are also sorted by these languages.</p>
-                </div>
-                <div class="verticalSection">
-                  <h3 class="sectionTitle">Series Overrides</h3>
-                  <p class="sectionLead">Override the settings above for specific series. Leave a field empty to keep this user's setting.</p>
-                  <div class="checkboxContainer checkboxContainer-withDescription">
-                    <label> <input is="emby-checkbox" type="checkbox" id="chkRememberSeriesChoices" /> <span>Remember my track changes per series</span> </label>
-                    <div class="fieldDescription">
-                      When this user switches audio or subtitles during an episode, the choice is saved here for that series, so the next episodes start with the same tracks. Marked as
-                      <span class="learnedBadge">Remembered</span>
-                      .
-                    </div>
-                  </div>
-                  <div class="inputContainer" style="margin-bottom: .4em;">
-                    <input type="search" id="txtLanguageSeriesSearch" class="emby-input" placeholder="🔍 Search for a series to add..." aria-label="Search for a series to add" autocomplete="off" />
-                  </div>
-                  <div class="seriesResults" id="languageSeriesResults">
-                  </div>
-                  <div class="seriesOverrideList" id="seriesOverrideList" data-empty="No series overrides. Use the search above to add one, or change tracks during an episode.">
-                  </div>
-                </div>
-              </div>
-              <div class="mrCard">
-                <h3>Playback correction</h3>
-                <p class="sectionLead">Applies to every user with language preferences.</p>
-                <div class="checkboxContainer checkboxContainer-withDescription">
-                  <label> <input is="emby-checkbox" type="checkbox" id="chkCorrectTracksAfterPlaybackStart" /> <span>Correct tracks after playback starts</span> </label>
-                  <div class="fieldDescription">
-                    For apps that ignore the server's track choice: about 1.5 seconds after playback starts, Mediarow switches to the preferred track, but only if a different one is playing. Adapted from
-                    <a href="https://github.com/Hightmar/jellyfin-langage-failover" target="_blank" rel="noopener">Language Failover</a>
-                    by Hightmar (MIT); you don't need both.
                   </div>
                 </div>
               </div>
@@ -962,15 +992,15 @@
                 <h3>Skip intro & next episode</h3>
                 <p class="sectionLead">Netflix-style "Skip Intro", "Skip Recap" and a "Next Episode" prompt when the credits start. Works in Jellyfin Web and in apps that support media segments (Android TV, Swiftfin, Findroid and others).</p>
                 <div class="checkboxContainer checkboxContainer-withDescription">
-                  <label> <input is="emby-checkbox" type="checkbox" id="chkEnableOnlineSkipSegments" /> <span>Find intro and credits times online</span> </label>
+                  <label> <input is="emby-checkbox" type="checkbox" id="chkEnableOnlineSkipSegments" /> <span>Find intro and credits times online (opt-in)</span> </label>
                   <div class="fieldDescription">
-                    Looks up episodes in
-                    <a href="https://aniskip.com" target="_blank" rel="noopener">AniSkip</a>
-                    (anime),
-                    <a href="https://theintrodb.org" target="_blank" rel="noopener">TheIntroDB</a>
+                    Off by default. When enabled, playback sends episode provider IDs (IMDb, TMDB, AniList/MAL) and season/episode numbers to third-party services:
+                    <a href="https://aniskip.com" target="_blank" rel="noopener noreferrer">AniSkip</a>
+                    (with <a href="https://anilist.co" target="_blank" rel="noopener noreferrer">AniList</a> for MAL ID resolution),
+                    <a href="https://theintrodb.org" target="_blank" rel="noopener noreferrer">TheIntroDB</a>,
                     and
-                    <a href="https://introdb.app" target="_blank" rel="noopener">IntroDB</a>
-                    ; no API key needed. Applies to every episode without markers of its own, so markers from a plugin such as Intro Skipper always take priority. Times are community-submitted and can be a few seconds off for a different release.
+                    <a href="https://introdb.app" target="_blank" rel="noopener noreferrer">IntroDB</a>.
+                    Applies to episodes without local markers of their own, so markers from a plugin such as Intro Skipper always take priority. Times are community-submitted and can be a few seconds off for a different release.
                   </div>
                 </div>
                 <div class="checkboxContainer checkboxContainer-withDescription">
@@ -1141,8 +1171,10 @@
 
         // Cache DOM elements - AIOStreams settings
         const txtAIOStreamsUrl = document.querySelector('#txtAIOStreamsUrl');
+        const btnToggleAIOStreamsUrl = document.querySelector('#btnToggleAIOStreamsUrl');
+        const txtAioStreamsLookupTimeoutMs = document.querySelector('#txtAioStreamsLookupTimeoutMs');
+        const txtAioStreamsProbeTimeoutMs = document.querySelector('#txtAioStreamsProbeTimeoutMs');
         const chkEnableHlsProbing = document.querySelector('#chkEnableHlsProbing');
-        const chkPreferOriginalLanguageStreams = document.querySelector('#chkPreferOriginalLanguageStreams');
         const chkEnableStreamRecovery = document.querySelector('#chkEnableStreamRecovery');
         const btnRunDiagnostics = document.querySelector('#btnRunDiagnostics');
         const chkDiagnosticsProbe = document.querySelector('#chkDiagnosticsProbe');
@@ -1155,6 +1187,8 @@
         // Cache DOM elements - subtitle settings
         const chkEnableSubtitles = document.querySelector('#chkEnableSubtitles');
         const txtOpenSubtitlesApiKey = document.querySelector('#txtOpenSubtitlesApiKey');
+        const txtOpenSubtitlesUsername = document.querySelector('#txtOpenSubtitlesUsername');
+        const txtOpenSubtitlesPassword = document.querySelector('#txtOpenSubtitlesPassword');
         const txtSubtitleLanguages = document.querySelector('#txtSubtitleLanguages');
         const txtMaxSubtitlesPerLanguage = document.querySelector('#txtMaxSubtitlesPerLanguage');
         const txtSubtitleCachePath = document.querySelector('#txtSubtitleCachePath');
@@ -1732,7 +1766,8 @@
         }
 
         function legacyLibraryPath(config, category) {
-          var root = (config.PersistentLibraryPath || '/mediarow').replace(/[\\/]+$/, '');
+          var root = (config.PersistentLibraryPath || '').trim().replace(/[\\/]+$/, '');
+          if (!root) return '';
           return root + (root.indexOf('\\') !== -1 ? '\\' : '/') + category;
         }
 
@@ -1785,19 +1820,22 @@
 
             // AIOStreams settings
             txtAIOStreamsUrl.value = config.AIOStreamsUrl || '';
+            txtAioStreamsLookupTimeoutMs.value = config.AioStreamsLookupTimeoutMs ?? 8000;
+            txtAioStreamsProbeTimeoutMs.value = config.AioStreamsProbeTimeoutMs ?? 10000;
             chkEnableHlsProbing.checked = config.EnableHlsProbing ?? false;
-            chkPreferOriginalLanguageStreams.checked = config.PreferOriginalLanguageStreams ?? true;
             chkEnableStreamRecovery.checked = config.EnableStreamRecovery ?? true;
-            chkEnableOnlineSkipSegments.checked = config.EnableOnlineSkipSegments ?? true;
+            chkEnableOnlineSkipSegments.checked = config.EnableOnlineSkipSegments ?? false;
             chkNetflixStylePlayerButtons.checked = config.NetflixStylePlayerButtons ?? true;
 
             // Subtitle settings
             chkEnableSubtitles.checked = config.EnableSubtitles ?? false;
             txtOpenSubtitlesApiKey.value = config.OpenSubtitlesApiKey || '';
+            if (txtOpenSubtitlesUsername) txtOpenSubtitlesUsername.value = config.OpenSubtitlesUsername || '';
+            if (txtOpenSubtitlesPassword) txtOpenSubtitlesPassword.value = config.OpenSubtitlesPassword || '';
             txtSubtitleLanguages.value = config.SubtitleLanguages || 'en';
             txtMaxSubtitlesPerLanguage.value = config.MaxSubtitlesPerLanguage ?? 1;
-            txtSubtitleCachePath.value = config.SubtitleCachePath || '/tmp/jellyfin-mediarow-subtitles';
-            chkUseJellyfinOSCredentials.checked = config.UseJellyfinOpenSubtitlesCredentials ?? true;
+            txtSubtitleCachePath.value = config.SubtitleCachePath || '';
+            chkUseJellyfinOSCredentials.checked = config.UseJellyfinOpenSubtitlesCredentials ?? false;
 
             // Persistence settings
             chkEnablePersistence.checked = config.EnablePersistence ?? false;
@@ -1907,8 +1945,9 @@
 
             // AIOStreams settings
             config.AIOStreamsUrl = txtAIOStreamsUrl.value.trim();
+            config.AioStreamsLookupTimeoutMs = Math.min(30000, Math.max(100, parseInt(txtAioStreamsLookupTimeoutMs.value, 10) || 8000));
+            config.AioStreamsProbeTimeoutMs = Math.min(30000, Math.max(1000, parseInt(txtAioStreamsProbeTimeoutMs.value, 10) || 10000));
             config.EnableHlsProbing = chkEnableHlsProbing.checked;
-            config.PreferOriginalLanguageStreams = chkPreferOriginalLanguageStreams.checked;
             config.EnableStreamRecovery = chkEnableStreamRecovery.checked;
             config.EnableOnlineSkipSegments = chkEnableOnlineSkipSegments.checked;
             config.NetflixStylePlayerButtons = chkNetflixStylePlayerButtons.checked;
@@ -1916,9 +1955,11 @@
             // Subtitle settings
             config.EnableSubtitles = chkEnableSubtitles.checked;
             config.OpenSubtitlesApiKey = txtOpenSubtitlesApiKey.value.trim();
+            if (txtOpenSubtitlesUsername) config.OpenSubtitlesUsername = txtOpenSubtitlesUsername.value.trim();
+            if (txtOpenSubtitlesPassword) config.OpenSubtitlesPassword = txtOpenSubtitlesPassword.value;
             config.SubtitleLanguages = txtSubtitleLanguages.value.trim() || 'en';
             config.MaxSubtitlesPerLanguage = parseInt(txtMaxSubtitlesPerLanguage.value, 10) || 1;
-            config.SubtitleCachePath = txtSubtitleCachePath.value.trim() || '/tmp/jellyfin-mediarow-subtitles';
+            config.SubtitleCachePath = txtSubtitleCachePath.value.trim();
             config.UseJellyfinOpenSubtitlesCredentials = chkUseJellyfinOSCredentials.checked;
 
             // Persistence settings
@@ -2008,15 +2049,22 @@
         }
 
         // Per-user audio/subtitle languages (adapted from the MIT-licensed Language Failover plugin by Hightmar)
+        const selPlaybackLanguageScope = document.querySelector('#selPlaybackLanguageScope');
+        const playbackLanguageScopeDescription = document.querySelector('#playbackLanguageScopeDescription');
+        const playbackLanguagePreferencesTitle = document.querySelector('#playbackLanguagePreferencesTitle');
+        const languageUserCard = document.querySelector('#languageUserCard');
         const selLanguageUser = document.querySelector('#selLanguageUser');
         const chkLanguageUserEnabled = document.querySelector('#chkLanguageUserEnabled');
         const languageUserSummary = document.querySelector('#languageUserSummary');
         const languageUserSettings = document.querySelector('#languageUserSettings');
+        const languageSeriesOverrides = document.querySelector('#languageSeriesOverrides');
         const selAudioMode = document.querySelector('#selAudioMode');
         const selSubtitleMode = document.querySelector('#selSubtitleMode');
         const audioModeDescription = document.querySelector('#audioModeDescription');
         const subtitleModeDescription = document.querySelector('#subtitleModeDescription');
         const audioLanguageBlock = document.querySelector('#audioLanguageBlock');
+        const understoodAudioLanguageBlock = document.querySelector('#understoodAudioLanguageBlock');
+        const understoodAudioLanguageLabel = document.querySelector('#understoodAudioLanguageLabel');
         const subtitleLanguageBlock = document.querySelector('#subtitleLanguageBlock');
         const preferNonForcedContainer = document.querySelector('#preferNonForcedContainer');
         const forcedWhenAudioMatchesContainer = document.querySelector('#forcedWhenAudioMatchesContainer');
@@ -2026,8 +2074,10 @@
         const chkLanguageForcedWhenAudioMatches = document.querySelector('#chkLanguageForcedWhenAudioMatches');
         const chkRememberSeriesChoices = document.querySelector('#chkRememberSeriesChoices');
         const audioLanguageList = document.querySelector('#audioLanguageList');
+        const understoodAudioLanguageList = document.querySelector('#understoodAudioLanguageList');
         const subtitleLanguageList = document.querySelector('#subtitleLanguageList');
         const selAudioLanguageAdd = document.querySelector('#selAudioLanguageAdd');
+        const selUnderstoodAudioLanguageAdd = document.querySelector('#selUnderstoodAudioLanguageAdd');
         const selSubtitleLanguageAdd = document.querySelector('#selSubtitleLanguageAdd');
         const txtLanguageSeriesSearch = document.querySelector('#txtLanguageSeriesSearch');
         const languageSeriesResultList = document.querySelector('#languageSeriesResults');
@@ -2047,7 +2097,7 @@
           default: 'Keeps the track Jellyfin picks.'
         };
         const subtitleModeHelp = {
-          WhenNeeded: 'On when the audio isn\'t in one of your languages, otherwise off.',
+          WhenNeeded: 'Full subtitles for audio you don\'t understand. Add the languages you can follow below.',
           Always: 'Always on, in your first available language.',
           ForcedOnly: 'Only signs and foreign-dialogue lines.',
           Off: 'Subtitles stay off.',
@@ -2056,6 +2106,7 @@
         let languageNames = new Map(fallbackLanguages);
         let languageUsers = [];
         let languagePreferences = [];
+        let sharedLanguagePreference;
         let languageUserId = '';
         let languageSeriesSearchTimer = null;
 
@@ -2076,13 +2127,19 @@
           };
         }
 
-        function preparePreference(pref) {
+        function preparePlaybackPreference(pref) {
           pref.AudioLanguages = pref.AudioLanguages || [];
+          pref.UnderstoodAudioLanguages = pref.UnderstoodAudioLanguages || [];
           pref.SubtitleLanguages = pref.SubtitleLanguages || [];
-          pref.SeriesOverrides = pref.SeriesOverrides || [];
           pref.SubtitleMode = subtitleModeName(pref.SubtitleMode);
-          pref.RememberSeriesChoices = pref.RememberSeriesChoices !== false;
           pref.AudioMode = pref.PreferOriginalAudio !== false ? 'original' : pref.AudioLanguages.length ? 'specific' : 'default';
+          return pref;
+        }
+
+        function preparePreference(pref) {
+          preparePlaybackPreference(pref);
+          pref.SeriesOverrides = pref.SeriesOverrides || [];
+          pref.RememberSeriesChoices = pref.RememberSeriesChoices !== false;
           pref.SeriesOverrides.forEach(entry => {
             entry.AudioLanguages = entry.AudioLanguages || [];
             entry.SubtitleLanguages = entry.SubtitleLanguages || [];
@@ -2095,8 +2152,13 @@
           return languagePreferences.find(pref => normalizeId(pref.UserId) === normalizeId(userId)) || null;
         }
 
-        // Editing any field turns preferences on for the selected user.
+        function editingEveryone() {
+          return selPlaybackLanguageScope.value === 'Everyone';
+        }
+
+        // Editing personal preferences turns them on for the selected user.
         function editableLanguagePreference() {
+          if (editingEveryone()) return sharedLanguagePreference;
           if (!languageUserId) return null;
           let pref = findLanguagePreference(languageUserId);
           if (!pref) {
@@ -2196,7 +2258,7 @@
           });
         }
 
-        function renderLanguageList(list, codes) {
+        function renderLanguageList(list, codes, ordered = true) {
           clearChildren(list);
           codes.forEach((code, index) => {
             const item = document.createElement('li');
@@ -2204,16 +2266,18 @@
             const label = document.createElement('span');
             label.textContent = languageLabel(code);
             item.appendChild(label);
-            item.appendChild(smallButton('↑', 'Move ' + code + ' up', function () {
-              if (index === 0) return;
-              codes.splice(index - 1, 0, codes.splice(index, 1)[0]);
-              renderLanguageUser();
-            }));
-            item.appendChild(smallButton('↓', 'Move ' + code + ' down', function () {
-              if (index === codes.length - 1) return;
-              codes.splice(index + 1, 0, codes.splice(index, 1)[0]);
-              renderLanguageUser();
-            }));
+            if (ordered) {
+              item.appendChild(smallButton('↑', 'Move ' + code + ' up', function () {
+                if (index === 0) return;
+                codes.splice(index - 1, 0, codes.splice(index, 1)[0]);
+                renderLanguageUser();
+              }));
+              item.appendChild(smallButton('↓', 'Move ' + code + ' down', function () {
+                if (index === codes.length - 1) return;
+                codes.splice(index + 1, 0, codes.splice(index, 1)[0]);
+                renderLanguageUser();
+              }));
+            }
             item.appendChild(smallButton('✕', 'Remove ' + code, function () {
               editableLanguagePreference();
               codes.splice(index, 1);
@@ -2269,16 +2333,26 @@
         }
 
         function renderLanguageUser() {
+          const everyone = editingEveryone();
           const stored = findLanguagePreference(languageUserId);
-          const pref = stored || preparePreference(newLanguagePreference(languageUserId));
-          const enabled = !!(stored && stored.Enabled);
-          chkLanguageUserEnabled.checked = enabled;
+          const pref = everyone ? sharedLanguagePreference : stored || preparePreference(newLanguagePreference(languageUserId));
+          const enabled = everyone || !!(stored && stored.Enabled);
+          playbackLanguageScopeDescription.textContent = everyone
+            ? 'Everyone starts playback with the preferences below. Saved personal preferences can be used again by switching modes.'
+            : 'Choose a user below. Accounts without enabled preferences use their Jellyfin playback settings.';
+          playbackLanguagePreferencesTitle.textContent = everyone ? 'Shared audio and subtitle preferences' : 'Audio and subtitle preferences';
+          understoodAudioLanguageLabel.textContent = everyone ? 'Languages viewers understand' : 'Languages I understand';
+          languageUserCard.style.display = everyone ? 'none' : '';
+          languageUserSettings.style.display = everyone || languageUserId ? '' : 'none';
+          languageSeriesOverrides.style.display = everyone ? 'none' : '';
+          chkLanguageUserEnabled.checked = !!(stored && stored.Enabled);
           languageUserSettings.classList[enabled ? 'remove' : 'add']('isInactive');
           selAudioMode.value = pref.AudioMode;
           selSubtitleMode.value = pref.SubtitleMode;
           audioModeDescription.textContent = audioModeHelp[pref.AudioMode];
           subtitleModeDescription.textContent = subtitleModeHelp[pref.SubtitleMode];
           audioLanguageBlock.style.display = pref.AudioMode === 'default' ? 'none' : '';
+          understoodAudioLanguageBlock.style.display = pref.SubtitleMode === 'WhenNeeded' ? '' : 'none';
           subtitleLanguageBlock.style.display = pref.SubtitleMode === 'Off' || pref.SubtitleMode === 'Default' ? 'none' : '';
           preferNonForcedContainer.style.display = pref.SubtitleMode === 'WhenNeeded' || pref.SubtitleMode === 'Always' ? '' : 'none';
           forcedWhenAudioMatchesContainer.style.display = pref.SubtitleMode === 'WhenNeeded' ? '' : 'none';
@@ -2286,11 +2360,14 @@
           audioListLabel.textContent = pref.AudioMode === 'original' ? 'Backup languages, if there is no original track' : 'Languages, in order';
           chkLanguagePreferNonForced.checked = pref.PreferNonForcedSubtitles !== false;
           chkLanguageForcedWhenAudioMatches.checked = pref.PreferForcedWhenAudioMatches !== false;
-          chkRememberSeriesChoices.checked = pref.RememberSeriesChoices;
           renderLanguageList(audioLanguageList, pref.AudioLanguages);
+          renderLanguageList(understoodAudioLanguageList, pref.UnderstoodAudioLanguages, false);
           renderLanguageList(subtitleLanguageList, pref.SubtitleLanguages);
-          renderSeriesOverrides(pref);
-          renderLanguageSummary();
+          if (!everyone) {
+            chkRememberSeriesChoices.checked = pref.RememberSeriesChoices;
+            renderSeriesOverrides(pref);
+            renderLanguageSummary();
+          }
         }
 
         function addLanguage(key, select) {
@@ -2326,6 +2403,7 @@
           }
 
           fillLanguageSelect(selAudioLanguageAdd);
+          fillLanguageSelect(selUnderstoodAudioLanguageAdd);
           fillLanguageSelect(selSubtitleLanguageAdd);
           clearChildren(selLanguageUser);
           languageUsers = users.map(user => ({ id: normalizeId(user.Id), name: user.Name }));
@@ -2342,12 +2420,11 @@
           });
           if (!languageUsers.some(user => user.id === languageUserId)) languageUserId = languageUsers.length ? languageUsers[0].id : '';
           selLanguageUser.value = languageUserId;
-          document.querySelector('#languageUserCard').style.display = '';
-          languageUserSettings.style.display = languageUserId ? '' : 'none';
           renderLanguageUser();
         }
 
         function addSeriesOverride(series) {
+          if (editingEveryone()) return;
           const pref = editableLanguagePreference();
           const id = normalizeId(series.Id);
           if (!pref || !id) return;
@@ -2364,8 +2441,9 @@
         async function searchLanguageSeries() {
           const api = window.ApiClient;
           const term = txtLanguageSeriesSearch.value.trim();
+          const selectedUserId = languageUserId;
           clearChildren(languageSeriesResultList);
-          if (term.length < 2 || !api || typeof api.getItems !== 'function') return;
+          if (editingEveryone() || !selectedUserId || term.length < 2 || !api || typeof api.getItems !== 'function') return;
           let results = [];
           try {
             const userId = typeof api.getCurrentUserId === 'function' ? api.getCurrentUserId() : undefined;
@@ -2376,7 +2454,7 @@
           } catch (err) {
             console.error('Mediarow: Series search failed', err);
           }
-          if (txtLanguageSeriesSearch.value.trim() !== term) return;
+          if (editingEveryone() || languageUserId !== selectedUserId || txtLanguageSeriesSearch.value.trim() !== term) return;
           if (!results.length) {
             languageSeriesResultList.appendChild(textElement('div', 'seriesResultEmpty', 'No series found.'));
             return;
@@ -2394,28 +2472,39 @@
 
         function loadLanguagePreferences(config) {
           languagePreferences = JSON.parse(JSON.stringify(config.UserLanguagePreferences || [])).map(preparePreference);
+          sharedLanguagePreference = preparePlaybackPreference(Object.assign({
+            PreferOriginalAudio: config.PreferOriginalLanguageStreams ?? true,
+            SubtitleMode: 'Default'
+          }, config.SharedPlaybackLanguagePreference));
+          const scope = config.PlaybackLanguageScope;
+          selPlaybackLanguageScope.value = scope === 'Everyone' || scope === 0 ? 'Everyone'
+            : scope === 'PerUser' || scope === 1 || languagePreferences.length ? 'PerUser' : 'Everyone';
           chkCorrectTracksAfterPlaybackStart.checked = config.CorrectTracksAfterPlaybackStart ?? true;
           return loadLanguageUsers();
         }
 
+        function serializePlaybackPreference(pref) {
+          const { AudioMode, ...saved } = pref;
+          saved.PreferOriginalAudio = AudioMode === 'original';
+          saved.AudioLanguages = AudioMode === 'default' ? [] : pref.AudioLanguages;
+          return saved;
+        }
+
         function saveLanguagePreferences(config) {
+          config.PlaybackLanguageScope = selPlaybackLanguageScope.value;
+          config.SharedPlaybackLanguagePreference = serializePlaybackPreference(sharedLanguagePreference);
           config.CorrectTracksAfterPlaybackStart = chkCorrectTracksAfterPlaybackStart.checked;
           config.UserLanguagePreferences = languagePreferences
             .filter(pref => pref.UserId)
-            .map(pref => {
-              const saved = Object.assign({}, pref, {
+            .map(pref => Object.assign(serializePlaybackPreference(pref), {
                 UserId: normalizeId(pref.UserId),
-                PreferOriginalAudio: pref.AudioMode === 'original',
-                AudioLanguages: pref.AudioMode === 'default' ? [] : pref.AudioLanguages,
                 SeriesOverrides: pref.SeriesOverrides.filter(entry => entry.SeriesId).map(entry => Object.assign({}, entry, {
                   PreferOriginalAudio: entry.Learned ? entry.PreferOriginalAudio : (entry.AudioLanguages.length ? false : null)
                 }))
-              });
-              delete saved.AudioMode;
-              return saved;
-            });
+            }));
         }
 
+        selPlaybackLanguageScope.addEventListener('change', renderLanguageUser);
         selLanguageUser.addEventListener('change', function () {
           languageUserId = normalizeId(selLanguageUser.value);
           renderLanguageUser();
@@ -2448,6 +2537,7 @@
           });
         });
         document.querySelector('#btnAddAudioLanguage').addEventListener('click', function () { addLanguage('AudioLanguages', selAudioLanguageAdd); });
+        document.querySelector('#btnAddUnderstoodAudioLanguage').addEventListener('click', function () { addLanguage('UnderstoodAudioLanguages', selUnderstoodAudioLanguageAdd); });
         document.querySelector('#btnAddSubtitleLanguage').addEventListener('click', function () { addLanguage('SubtitleLanguages', selSubtitleLanguageAdd); });
         txtLanguageSeriesSearch.addEventListener('input', function () {
           clearTimeout(languageSeriesSearchTimer);
@@ -2596,9 +2686,23 @@
 
         // Set up event listeners once
         form.addEventListener('submit', saveConfig);
+        if (btnToggleAIOStreamsUrl && txtAIOStreamsUrl) {
+          btnToggleAIOStreamsUrl.addEventListener('click', function () {
+            const reveal = txtAIOStreamsUrl.type === 'password';
+            txtAIOStreamsUrl.type = reveal ? 'text' : 'password';
+            btnToggleAIOStreamsUrl.textContent = reveal ? 'Hide' : 'Show';
+            btnToggleAIOStreamsUrl.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+          });
+        }
         btnRunDiagnostics.addEventListener('click', runDiagnostics);
         selCatalogProvider.addEventListener('change', updateCatalogProviderVisibility);
-        selStreamProvider.addEventListener('change', updateStreamProviderVisibility);
+        selStreamProvider.addEventListener('change', function () {
+          if (selStreamProvider.value === 'AIOStreams') {
+            chkEnablePersistence.checked = true;
+            updatePersistenceSettingsVisibility();
+          }
+          updateStreamProviderVisibility();
+        });
         selLanguageMode.addEventListener('change', updateLanguageVisibility);
         chkEnableAnimeAudioVersions.addEventListener('change', updateAnimeAudioTracksVisibility);
         chkEnableSubtitles.addEventListener('change', updateSubtitleSettingsVisibility);

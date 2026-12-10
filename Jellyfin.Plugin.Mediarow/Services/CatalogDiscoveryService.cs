@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
@@ -60,6 +62,7 @@ public class CatalogDiscoveryService
     private readonly IMemoryCache _cache;
     private readonly ILogger<CatalogDiscoveryService> _logger;
     private readonly SemaphoreSlim _externalIdGate = new(6, 6);
+    private readonly ConcurrentDictionary<int, Lazy<Task<TmdbExternalIds?>>> _externalIdsInFlight = new();
 
     public CatalogDiscoveryService(
         StremioCatalogProvider stremio,
@@ -211,6 +214,7 @@ public class CatalogDiscoveryService
         string? contentCategory,
         CancellationToken cancellationToken = default)
     {
+        var started = Stopwatch.GetTimestamp();
         if (offset < 0 || count is <= 0 or > MaxPageSize || offset > MaxWindowItems - count)
         {
             return (Array.Empty<BaseItemDto>(), false);
@@ -231,7 +235,7 @@ public class CatalogDiscoveryService
                     continue;
                 }
 
-                var dto = await _searchResultFactory.CreateDtoFromCatalogItemAsync(catalogItem, cancellationToken).ConfigureAwait(false);
+                var dto = _searchResultFactory.CreateDtoFromCatalogItem(catalogItem);
                 if ((contentCategory == null || HomeRowContentFilter.Matches(dto, config, contentCategory)) &&
                     (!request.AnimeOnly || MediarowService.IsAnime(dto)) &&
                     seen.Add(dto.Id))
@@ -248,6 +252,8 @@ public class CatalogDiscoveryService
         }
 
         var window = collected.Skip(offset).Take(count).ToList();
+        _logger.LogDebug("[Mediarow] Catalog {Source} {Type} offset {Offset} returned {Count} items in {Elapsed:F2} ms",
+            request.Source, request.ContentType, offset, window.Count, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         return (window, collected.Count > checked(offset + count));
     }
 
@@ -550,7 +556,7 @@ public class CatalogDiscoveryService
             else
             {
                 // AIOStreams and series pages need IMDb/TVDB ids, which discover results lack.
-                var externalIds = await Task.WhenAll(body.Results.Select(result => GetSeriesExternalIdsAsync(client, result.Id, cancellationToken)))
+                var externalIds = await Task.WhenAll(body.Results.Select(result => GetSeriesExternalIdsAsync(result.Id, cancellationToken)))
                     .ConfigureAwait(false);
                 items.AddRange(body.Results
                     .Select((result, index) => (Result: result, Ids: externalIds[index]))
@@ -569,36 +575,57 @@ public class CatalogDiscoveryService
         }
     }
 
-    private async Task<TmdbExternalIds?> GetSeriesExternalIdsAsync(HttpClient client, int tmdbId, CancellationToken cancellationToken)
+    private Task<TmdbExternalIds?> GetSeriesExternalIdsAsync(int tmdbId, CancellationToken cancellationToken)
     {
         var cacheKey = $"discovery:tmdb:tv-external:{tmdbId}";
         if (_cache.TryGetValue<TmdbExternalIds>(cacheKey, out var cached))
         {
-            return cached;
+            return Task.FromResult(cached);
         }
 
-        await _externalIdGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var work = _externalIdsInFlight.GetOrAdd(tmdbId, static (id, state) =>
+            new Lazy<Task<TmdbExternalIds?>>(() => state.Service.FetchSeriesExternalIdsAsync(id, state.CacheKey)),
+            (Service: this, CacheKey: cacheKey));
+        return work.Value.WaitAsync(cancellationToken);
+    }
+
+    private async Task<TmdbExternalIds?> FetchSeriesExternalIdsAsync(int tmdbId, string cacheKey)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         try
         {
-            var url = $"{TmdbBaseUrl}/tv/{tmdbId.ToString(CultureInfo.InvariantCulture)}/external_ids?api_key={Uri.EscapeDataString(Config.TmdbApiKey)}";
-            using var response = await client.GetAsync(url, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+            if (_cache.TryGetValue<TmdbExternalIds>(cacheKey, out var cached))
             {
-                return null;
+                return cached;
             }
 
-            var ids = await response.Content.ReadFromJsonAsync<TmdbExternalIds>(cancellationToken).ConfigureAwait(false);
-            // Ids never change; keep them for a week.
-            _cache.Set(cacheKey, ids, TimeSpan.FromDays(7));
-            return ids;
+            await _externalIdGate.WaitAsync(deadline.Token).ConfigureAwait(false);
+            try
+            {
+                using var client = _httpClientFactory.CreateClient();
+                var url = $"{TmdbBaseUrl}/tv/{tmdbId.ToString(CultureInfo.InvariantCulture)}/external_ids?api_key={Uri.EscapeDataString(Config.TmdbApiKey)}";
+                using var response = await client.GetAsync(url, deadline.Token).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                {
+                    return null;
+                }
+
+                var ids = await response.Content.ReadFromJsonAsync<TmdbExternalIds>(deadline.Token).ConfigureAwait(false);
+                _cache.Set(cacheKey, ids, TimeSpan.FromDays(7));
+                return ids;
+            }
+            finally
+            {
+                _externalIdGate.Release();
+            }
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException && !cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException)
         {
             return null;
         }
         finally
         {
-            _externalIdGate.Release();
+            _externalIdsInFlight.TryRemove(tmdbId, out _);
         }
     }
 

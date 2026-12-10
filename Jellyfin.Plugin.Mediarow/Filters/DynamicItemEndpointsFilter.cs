@@ -42,6 +42,12 @@ public class DynamicItemEndpointsFilter : IAsyncActionFilter, IOrderedFilter
 
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
+        if (MediarowPlugin.Instance?.Configuration is { Enabled: false })
+        {
+            await next();
+            return;
+        }
+
         var actionName = (context.ActionDescriptor as ControllerActionDescriptor)?.ActionName;
 
         // Check if this is an action we should intercept

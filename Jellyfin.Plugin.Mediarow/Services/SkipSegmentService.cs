@@ -24,6 +24,7 @@ public class SkipSegmentService(
     public const string AniSkipUrl = "https://api.aniskip.com/v2/skip-times/";
     public const string TheIntroDbUrl = "https://api.theintrodb.org/v2/media";
     public const string IntroDbUrl = "https://api.introdb.app/segments";
+    public const int MaxResponseBytes = 512 * 1024;
 
     // Credits that end this close to the end of the episode run to the end, which also lets clients show "Next episode".
     private static readonly long CreditsTailTicks = TimeSpan.FromSeconds(30).Ticks;
@@ -224,14 +225,18 @@ public class SkipSegmentService(
         using var message = new HttpRequestMessage(HttpMethod.Get, url);
         message.Headers.UserAgent.ParseAdd("Jellyfin-Mediarow");
         message.Headers.Accept.ParseAdd("application/json");
-        using var response = await client.SendAsync(message, timeout.Token).ConfigureAwait(false);
+        using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             return null;
         }
 
-        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
-        return await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token).ConfigureAwait(false);
+        var payload = await OutboundHttpSecurity.ReadBoundedBytesAsync(
+            response.Content,
+            MaxResponseBytes,
+            SourceTimeout,
+            timeout.Token).ConfigureAwait(false);
+        return JsonDocument.Parse(payload);
     }
 
     internal sealed record RawSegments((long Start, long? End)? Intro, (long Start, long? End)? Recap, (long Start, long? End)? Outro)

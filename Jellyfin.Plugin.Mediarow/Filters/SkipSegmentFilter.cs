@@ -32,7 +32,7 @@ public sealed class SkipSegmentFilter(ILibraryManager libraryManager, SkipSegmen
     {
         var config = Config ?? MediarowPlugin.Instance?.Configuration;
         var action = (context.ActionDescriptor as ControllerActionDescriptor)?.ActionName;
-        if (config is not { EnableOnlineSkipSegments: true } ||
+        if (config is not { Enabled: true, EnableOnlineSkipSegments: true } ||
             action is not ("GetItemSegments" or "GetPlaybackInfo" or "GetPostedPlaybackInfo") ||
             !context.ActionArguments.TryGetValue("itemId", out var idValue) || idValue is not Guid itemId)
         {
@@ -57,7 +57,8 @@ public sealed class SkipSegmentFilter(ILibraryManager libraryManager, SkipSegmen
         if (action is "GetPlaybackInfo" or "GetPostedPlaybackInfo")
         {
             if (executed.Result is ObjectResult { Value: PlaybackInfoResponse playback } &&
-                libraryManager.GetItemById(itemId) is Episode)
+                libraryManager.GetItemById(itemId) is Episode playbackEpisode &&
+                HasSupportedProviderIds(playbackEpisode))
             {
                 foreach (var source in playback.MediaSources ?? [])
                 {
@@ -91,6 +92,16 @@ public sealed class SkipSegmentFilter(ILibraryManager libraryManager, SkipSegmen
     public async Task<MediaSegmentDto[]?> AddSegmentsAsync(
         Episode episode, IReadOnlyList<MediaSegmentDto> existing, ISet<MediaSegmentType>? requested, CancellationToken cancellationToken)
     {
+        // When a local provider (e.g. Intro Skipper) already supplied both Intro and Outro, avoid
+        // blocking external HTTP lookups solely to check for an optional Recap unless explicitly requested.
+        bool hasCoreSegments = existing.Any(segment => segment.Type == MediaSegmentType.Intro) &&
+            existing.Any(segment => segment.Type == MediaSegmentType.Outro);
+        bool explicitRecapRequested = requested != null && requested.Contains(MediaSegmentType.Recap);
+        if (hasCoreSegments && !explicitRecapRequested)
+        {
+            return null;
+        }
+
         var wanted = new[] { MediaSegmentType.Intro, MediaSegmentType.Recap, MediaSegmentType.Outro }
             .Where(type => (requested == null || requested.Contains(type)) && existing.All(segment => segment.Type != type))
             .ToHashSet();
@@ -99,7 +110,8 @@ public sealed class SkipSegmentFilter(ILibraryManager libraryManager, SkipSegmen
             return null;
         }
 
-        var series = episode.Series;
+        var series = (episode.SeriesId != Guid.Empty ? libraryManager.GetItemById(episode.SeriesId) as Series : null)
+            ?? episode.Series;
         string? Id(string name) => series?.GetProviderId(name) is { Length: > 0 } value ? value : null;
         var request = new SkipSegmentRequest(
             Id("Imdb"), Id("Tmdb"), Id("AniList"), Id("Mal") ?? Id("MyAnimeList"),
@@ -121,6 +133,27 @@ public sealed class SkipSegmentFilter(ILibraryManager libraryManager, SkipSegmen
         }
 
         return existing.Concat(added).OrderBy(segment => segment.StartTicks).ToArray();
+    }
+
+    private bool HasSupportedProviderIds(Episode episode)
+    {
+        if (!episode.IndexNumber.HasValue)
+        {
+            return false;
+        }
+
+        var series = (episode.SeriesId != Guid.Empty ? libraryManager.GetItemById(episode.SeriesId) as Series : null)
+            ?? episode.Series;
+        if (series == null)
+        {
+            return false;
+        }
+
+        return !string.IsNullOrWhiteSpace(series.GetProviderId("Imdb")) ||
+            !string.IsNullOrWhiteSpace(series.GetProviderId("Tmdb")) ||
+            !string.IsNullOrWhiteSpace(series.GetProviderId("AniList")) ||
+            !string.IsNullOrWhiteSpace(series.GetProviderId("Mal")) ||
+            !string.IsNullOrWhiteSpace(series.GetProviderId("MyAnimeList"));
     }
 
     private Episode? ResolveEpisode(Guid id) =>

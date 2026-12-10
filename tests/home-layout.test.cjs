@@ -104,6 +104,33 @@ test('desktop settings navigation and provider setup stay inside the plugin page
     assert.equal(ui.get('playbackSetupNote').hidden, false);
 });
 
+test('selecting AIOStreams enables and saves library integration', async () => {
+    const ui = await editor({
+        StreamProvider: 'None',
+        TriggerLibraryScan: false,
+        MoviesLibraryPath: '/media/movies',
+        SeriesLibraryPath: '/media/tv',
+        AnimeLibraryPath: '/media/anime'
+    });
+    const provider = ui.get('selStreamProvider');
+    const persistence = ui.get('chkEnablePersistence');
+
+    provider.value = 'Direct';
+    await provider.emit('change');
+    assert.equal(persistence.checked, false);
+
+    provider.value = 'AIOStreams';
+    await provider.emit('change');
+    assert.equal(persistence.checked, true);
+    assert.equal(ui.get('persistenceSettings').style.display, 'block');
+    assert.equal(ui.get('playbackSetupNote').hidden, false);
+
+    const saved = await ui.save();
+    assert.equal(saved.StreamProvider, 'AIOStreams');
+    assert.equal(saved.EnablePersistence, true);
+    assert.equal(saved.TriggerLibraryScan, false);
+});
+
 test('all scalar settings round-trip through the desktop form, including disabled switches', async () => {
     const settings = {
         Enabled: ['chkEnabled', false], CreateMediaOnView: ['chkCreateMediaOnView', true],
@@ -117,7 +144,8 @@ test('all scalar settings round-trip through the desktop form, including disable
         DirectTvUrlTemplate: ['txtDirectTvUrl', 'https://streams.test/tv/{imdb}/{season}/{episode}'],
         DirectAnimeUrlTemplate: ['txtDirectAnimeUrl', 'https://streams.test/anime/{anilist}/{audio}'],
         ShowUnreleasedStreams: ['chkShowUnreleasedStreams', true], EnableAnimeAudioVersions: ['chkEnableAnimeAudioVersions', true],
-        AnimeAudioTracks: ['txtAnimeAudioTracks', 'sub,dub,original'], PreferOriginalLanguageStreams: ['chkPreferOriginalLanguageStreams', false],
+        AnimeAudioTracks: ['txtAnimeAudioTracks', 'sub,dub,original'],
+        AioStreamsLookupTimeoutMs: ['txtAioStreamsLookupTimeoutMs', 6400], AioStreamsProbeTimeoutMs: ['txtAioStreamsProbeTimeoutMs', 12500],
         EnableStreamRecovery: ['chkEnableStreamRecovery', false], EnableOnlineSkipSegments: ['chkEnableOnlineSkipSegments', false],
         NetflixStylePlayerButtons: ['chkNetflixStylePlayerButtons', false],
         LanguageMode: ['selLanguageMode', 'Override'], PreferredLanguage: ['selPreferredLanguage', 'nld'],
@@ -326,6 +354,7 @@ test('per-user language preferences round-trip and keep other users', async () =
     ui.get('chkCorrectTracksAfterPlaybackStart').checked = false;
 
     const saved = await ui.save();
+    assert.equal(saved.PlaybackLanguageScope, 'PerUser');
     assert.equal(saved.CorrectTracksAfterPlaybackStart, false);
     assert.equal(saved.UserLanguagePreferences.length, 2);
     const alicePrefs = saved.UserLanguagePreferences[0];
@@ -366,8 +395,100 @@ test('audio mode "Jellyfin default" clears the audio list and disabling keeps se
     assert.equal(saved.SubtitleMode, 'Always');
 });
 
-test('language section tolerates servers without user or culture APIs', async () => {
-    const ui = await editor({});
+test('understood audio languages can be added, reviewed and removed per user', async () => {
+    const alice = '11111111222233334444555555555555';
+    const bob = 'aaaaaaaabbbbccccddddeeeeeeeeeeee';
+    const api = { getUsers: async () => [{ Id: alice, Name: 'Alice' }, { Id: bob, Name: 'Bob' }] };
+    const ui = await editor({ UserLanguagePreferences: [{ UserId: alice, PreferOriginalAudio: false, SubtitleLanguages: ['dut'] }] }, api);
+    const select = ui.get('selUnderstoodAudioLanguageAdd');
+    for (const code of ['eng', 'dut', 'eng']) {
+        select.value = code;
+        await ui.get('btnAddUnderstoodAudioLanguage').emit('click');
+    }
+    const languageList = ui.get('understoodAudioLanguageList');
+    assert.equal(languageList.children.length, 2);
+    await languageList.children[1].children.find(child => child.title === 'Remove dut').emit('click');
+    assert.equal(ui.get('selAudioMode').value, 'default');
+
+    const saved = await ui.save();
+    const [preference] = saved.UserLanguagePreferences;
+    assert.deepEqual(preference.UnderstoodAudioLanguages, ['eng']);
+    assert.deepEqual(preference.SubtitleLanguages, ['dut']);
+    assert.deepEqual(preference.AudioLanguages, []);
+
+    const reopened = await editor(saved, api);
+    assert.equal(reopened.get('understoodAudioLanguageList').children[0].children[0].textContent, 'English (eng)');
+    reopened.get('selSubtitleMode').value = 'Always';
+    await reopened.get('selSubtitleMode').emit('change');
+    assert.equal(reopened.get('understoodAudioLanguageBlock').style.display, 'none');
+    assert.deepEqual((await reopened.save()).UserLanguagePreferences[0].UnderstoodAudioLanguages, ['eng']);
+    reopened.get('selLanguageUser').value = bob;
+    await reopened.get('selLanguageUser').emit('change');
+    assert.equal(reopened.get('understoodAudioLanguageList').children.length, 0);
+});
+
+test('shared and per-user playback preferences can be switched and saved independently', async () => {
+    const id = 'aaaaaaaabbbbccccddddeeeeeeeeeeee';
+    const api = { getUsers: async () => [{ Id: id, Name: 'Sam' }] };
+    const ui = await editor({
+        PlaybackLanguageScope: 0,
+        UserLanguagePreferences: [{ UserId: id, Enabled: true, PreferOriginalAudio: false, AudioLanguages: ['jpn'],
+            SeriesOverrides: [{ SeriesId: 'abc', SeriesName: 'Lost', AudioLanguages: ['ger'] }] }]
+    }, api);
+    const scope = ui.get('selPlaybackLanguageScope');
+    assert.equal(scope.value, 'Everyone');
+    assert.equal(ui.get('selAudioMode').value, 'original');
+    assert.equal(ui.get('languageUserCard').style.display, 'none');
+    assert.equal(ui.get('languageSeriesOverrides').style.display, 'none');
+
+    ui.get('selAudioMode').value = 'specific';
+    await ui.get('selAudioMode').emit('change');
+    ui.get('selAudioLanguageAdd').value = 'eng';
+    await ui.get('btnAddAudioLanguage').emit('click');
+    ui.get('selSubtitleMode').value = 'WhenNeeded';
+    await ui.get('selSubtitleMode').emit('change');
+    ui.get('selUnderstoodAudioLanguageAdd').value = 'eng';
+    await ui.get('btnAddUnderstoodAudioLanguage').emit('click');
+    ui.get('selSubtitleLanguageAdd').value = 'dut';
+    await ui.get('btnAddSubtitleLanguage').emit('click');
+
+    scope.value = 'PerUser';
+    await scope.emit('change');
+    assert.equal(ui.get('languageUserCard').style.display, '');
+    assert.equal(ui.get('languageSeriesOverrides').style.display, '');
+    assert.equal(ui.get('audioLanguageList').children[0].children[0].textContent, 'Japanese (jpn)');
+    assert.equal(ui.get('seriesOverrideList').children.length, 1);
+    ui.get('selSubtitleMode').value = 'Off';
+    await ui.get('selSubtitleMode').emit('change');
+
+    const saved = await ui.save();
+    assert.equal(saved.PlaybackLanguageScope, 'PerUser');
+    assert.equal(saved.SharedPlaybackLanguagePreference.SubtitleMode, 'WhenNeeded');
+    assert.equal(saved.SharedPlaybackLanguagePreference.PreferOriginalAudio, false);
+    assert.deepEqual(saved.SharedPlaybackLanguagePreference.AudioLanguages, ['eng']);
+    assert.deepEqual(saved.SharedPlaybackLanguagePreference.UnderstoodAudioLanguages, ['eng']);
+    assert.deepEqual(saved.SharedPlaybackLanguagePreference.SubtitleLanguages, ['dut']);
+    assert.deepEqual(saved.UserLanguagePreferences[0].AudioLanguages, ['jpn']);
+    assert.equal(saved.UserLanguagePreferences[0].SubtitleMode, 'Off');
+
+    const reopened = await editor(saved, api);
+    const reopenedScope = reopened.get('selPlaybackLanguageScope');
+    reopenedScope.value = 'Everyone';
+    await reopenedScope.emit('change');
+    assert.equal(reopened.get('audioLanguageList').children[0].children[0].textContent, 'English (eng)');
+    assert.equal(reopened.get('understoodAudioLanguageList').children.length, 1);
+    assert.equal(reopened.get('subtitleLanguageList').children.length, 1);
+    assert.equal((await reopened.save()).PlaybackLanguageScope, 'Everyone');
+});
+
+test('legacy shared settings are editable without user or culture APIs', async () => {
+    const ui = await editor({ PreferOriginalLanguageStreams: false });
+    assert.equal(ui.get('selPlaybackLanguageScope').value, 'Everyone');
+    assert.equal(ui.get('languageUserSettings').style.display, '');
+    assert.equal(ui.get('selAudioMode').value, 'default');
+    assert.equal(ui.get('selSubtitleMode').value, 'Default');
+    ui.get('selPlaybackLanguageScope').value = 'PerUser';
+    await ui.get('selPlaybackLanguageScope').emit('change');
     assert.equal(ui.get('languageUserSettings').style.display, 'none');
     const saved = await ui.save();
     assert.deepEqual(saved.UserLanguagePreferences, []);
@@ -454,4 +575,54 @@ test('unsaved cleanup is optional and its custom grace period survives saving an
     const disabled = await reloaded.save();
     assert.equal(disabled.CleanupUnsavedItems, false);
     assert.equal(disabled.UnsavedItemGraceMinutes, 17);
+});
+
+test('configPage protects external target=_blank links and masks AIOStreams URL with reveal toggle', async () => {
+    const anchors = html.match(/<a\b[^>]*target="_blank"[^>]*>/gi) || [];
+    assert.ok(anchors.length > 0);
+    for (const tag of anchors) {
+        assert.match(tag, /\brel="[^"]*\bnoopener\b[^"]*"/i, 'Missing rel=noopener on ' + tag);
+    }
+    assert.match(html, /<input[^>]*type="password"[^>]*id="txtAIOStreamsUrl"[^>]*autocomplete="off"/i);
+
+    const ui = await editor({ AIOStreamsUrl: 'https://aiostreams.test/E2_secret' });
+    const input = ui.get('txtAIOStreamsUrl');
+    const toggle = ui.get('btnToggleAIOStreamsUrl');
+    input.type = 'password';
+    await toggle.emit('click');
+    assert.equal(input.type, 'text');
+    assert.equal(toggle.textContent, 'Hide');
+    assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+    await toggle.emit('click');
+    assert.equal(input.type, 'password');
+    assert.equal(toggle.textContent, 'Show');
+    assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+
+    // OpenSubtitles cross-plugin credential fallback defaults to false (opt-in only).
+    assert.equal(ui.get('chkUseJellyfinOSCredentials').checked, false);
+    ui.get('txtOpenSubtitlesUsername').value = 'my-user';
+    ui.get('txtOpenSubtitlesPassword').value = 'my-pass';
+    const saved = await ui.save();
+    assert.equal(saved.UseJellyfinOpenSubtitlesCredentials, false);
+    assert.equal(saved.OpenSubtitlesUsername, 'my-user');
+    assert.equal(saved.OpenSubtitlesPassword, 'my-pass');
+});
+
+test('configPage defaults skip segments off, keeps blank cross-platform paths, and avoids debrid copy', async () => {
+    const ui = await editor({});
+    assert.equal(ui.get('chkEnableOnlineSkipSegments').checked, false);
+    assert.equal(ui.get('txtSubtitleCachePath').value, '');
+    assert.equal(ui.get('txtMoviesLibraryPath').value, '');
+    assert.equal(ui.get('txtSeriesLibraryPath').value, '');
+    assert.equal(ui.get('txtAnimeLibraryPath').value, '');
+
+    const saved = await ui.save();
+    assert.equal(saved.EnableOnlineSkipSegments, false);
+    assert.equal(saved.SubtitleCachePath, '');
+    assert.equal(saved.MoviesLibraryPath, '');
+
+    assert.match(html, /AniSkip[\s\S]*AniList[\s\S]*TheIntroDB[\s\S]*IntroDB/);
+    assert.doesNotMatch(html, /\/tmp\/jellyfin-mediarow-subtitles/i);
+    assert.doesNotMatch(html, /\bdebrid\b/i);
+    assert.doesNotMatch(html, /\btorrentio\b/i);
 });

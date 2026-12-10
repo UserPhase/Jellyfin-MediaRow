@@ -56,6 +56,9 @@ public class SearchResultFactory
     /// This is used by the new catalog provider abstraction.
     /// </summary>
     public Task<BaseItemDto> CreateDtoFromCatalogItemAsync(CatalogItem item, CancellationToken cancellationToken = default)
+        => Task.FromResult(CreateDtoFromCatalogItem(item));
+
+    internal BaseItemDto CreateDtoFromCatalogItem(CatalogItem item)
     {
         // Determine the DynamicUri based on available IDs
         DynamicUri dynamicUri;
@@ -82,7 +85,8 @@ public class SearchResultFactory
         // Check if content is released
         // Treat null ReleaseDate as released (reasonable for catalog search results)
         var isReleased = !item.ReleaseDate.HasValue || item.ReleaseDate.Value <= DateTime.UtcNow;
-        var shouldBePlayable = config?.ShowUnreleasedStreams == true || isReleased;
+        var requiresPersistence = config?.StreamProvider == StreamProvider.AIOStreams && config.EnablePersistence != true;
+        var shouldBePlayable = !requiresPersistence && (config?.ShowUnreleasedStreams == true || isReleased);
 
         var isMovie = item.Type == CatalogContentType.Movie;
         var itemKind = isMovie ? BaseItemKind.Movie : BaseItemKind.Series;
@@ -151,7 +155,7 @@ public class SearchResultFactory
         // Store the CatalogItem source for enrichment later
         _itemCache.StoreCatalogSource(dto.Id, item.Source);
 
-        return Task.FromResult(dto);
+        return dto;
     }
 
     /// <summary>
@@ -203,7 +207,8 @@ public class SearchResultFactory
 
         // Check if movie is released (for hiding play button on unreleased content)
         var movieIsReleased = premiereDate.HasValue && premiereDate.Value <= DateTime.UtcNow;
-        var shouldBePlayable = config?.ShowUnreleasedStreams == true || movieIsReleased;
+        var requiresPersistence = config?.StreamProvider == StreamProvider.AIOStreams && config.EnablePersistence != true;
+        var shouldBePlayable = !requiresPersistence && (config?.ShowUnreleasedStreams == true || movieIsReleased);
 
         _logger.LogDebug("[Mediarow] CreateMovieDto '{Name}': ReleaseDate={Date}, IsReleased={Released}, ShowUnreleasedStreams={ShowUnreleased}, ShouldBePlayable={ShouldPlay}",
             movie.Title, premiereDate, movieIsReleased, config?.ShowUnreleasedStreams, shouldBePlayable);
@@ -290,13 +295,16 @@ public class SearchResultFactory
             return dto;
         }
 
-        var details = await _tmdbClient.GetMovieDetailsAsync(tmdbId, cancellationToken);
+        var detailsTask = _tmdbClient.GetMovieDetailsAsync(tmdbId, cancellationToken);
+        var imageBaseUrlTask = _tmdbClient.GetImageBaseUrlAsync(cancellationToken);
+        await Task.WhenAll(detailsTask, imageBaseUrlTask).ConfigureAwait(false);
+        var details = await detailsTask.ConfigureAwait(false);
         if (details == null)
         {
             return dto;
         }
 
-        var imageBaseUrl = await _tmdbClient.GetImageBaseUrlAsync(cancellationToken);
+        var imageBaseUrl = await imageBaseUrlTask.ConfigureAwait(false);
 
         // Add IMDb ID if available
         if (!string.IsNullOrEmpty(details.ImdbId))
@@ -971,7 +979,7 @@ public class SearchResultFactory
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "[Mediarow] Failed to fetch official TMDB data for '{Name}', falling back", seriesName);
+                _logger.LogWarning("[Mediarow] Failed to fetch official TMDB data for '{Name}' ({ErrorType}), falling back", seriesName, ex.GetType().Name);
             }
         }
 
@@ -987,14 +995,14 @@ public class SearchResultFactory
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "[Mediarow] Failed to fetch official TVDB data for '{Name}', falling back to Stremio structure", seriesName);
+                _logger.LogWarning("[Mediarow] Failed to fetch official TVDB data for '{Name}' ({ErrorType}), falling back to Stremio structure", seriesName, ex.GetType().Name);
             }
         }
 
         if (tvdbSeries?.Episodes != null && tvdbSeries.Episodes.Count > 0)
         {
             await CreateSeasonsAndEpisodesFromStremioWithOfficialOrderAsync(
-                details, tvdbSeries, seriesId, seriesName, seriesImdbId, seriesImageUrl, isAnime, config);
+                details, tvdbSeries, seriesId, seriesName, seriesImdbId, seriesImageUrl, isAnime, config, cancellationToken);
             return;
         }
 
@@ -1409,6 +1417,49 @@ public class SearchResultFactory
         return dto;
     }
 
+    private const int MaxConcurrentEpisodeTranslations = 8;
+
+    private async Task<Dictionary<int, TvdbTranslationData>> FetchEpisodeTranslationsAsync(
+        IReadOnlyList<TvdbEpisode> episodes,
+        string languageCode,
+        CancellationToken cancellationToken)
+    {
+        var episodeTranslations = new Dictionary<int, TvdbTranslationData>();
+        if (string.IsNullOrEmpty(languageCode) || episodes.Count == 0)
+        {
+            return episodeTranslations;
+        }
+
+        _logger.LogDebug("[Mediarow] Fetching translations for {Count} episodes in language {Lang}",
+            episodes.Count, languageCode);
+
+        using var gate = new SemaphoreSlim(MaxConcurrentEpisodeTranslations, MaxConcurrentEpisodeTranslations);
+        var translationTasks = episodes.Select(async ep =>
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var translation = await _tvdbClient.GetEpisodeTranslationAsync(ep.Id, languageCode, cancellationToken).ConfigureAwait(false);
+                return (ep.Id, translation);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+
+        var results = await Task.WhenAll(translationTasks).ConfigureAwait(false);
+        foreach (var (episodeId, translation) in results)
+        {
+            if (translation != null)
+            {
+                episodeTranslations[episodeId] = translation;
+            }
+        }
+
+        return episodeTranslations;
+    }
+
     /// <summary>
     /// Helper to map Stremio episodes to Official TVDB order.
     /// </summary>
@@ -1420,7 +1471,8 @@ public class SearchResultFactory
         string? seriesImdbId,
         string? seriesImageUrl,
         bool isAnime,
-        PluginConfiguration? config)
+        PluginConfiguration? config,
+        CancellationToken cancellationToken)
     {
         _logger.LogInformation("[Mediarow] Mapping Stremio episodes to Official TVDB Order for '{Name}'", seriesName);
 
@@ -1448,30 +1500,11 @@ public class SearchResultFactory
             .ThenBy(e => e.Number)
             .ToList() ?? new List<TvdbEpisode>();
 
-        // 3. Fetch Translations (Fix for Language Issue)
+        // 3. Fetch Translations with bounded concurrency and request cancellation
         var languageCode = config?.GetTvdbLanguageCode();
-        var episodeTranslations = new Dictionary<int, TvdbTranslationData>();
-        
-        if (!string.IsNullOrEmpty(languageCode) && tvdbEpisodes.Count > 0)
-        {
-            _logger.LogDebug("[Mediarow] Fetching translations for {Count} episodes in language {Lang}",
-                tvdbEpisodes.Count, languageCode);
-
-            var translationTasks = tvdbEpisodes.Select(async ep =>
-            {
-                var translation = await _tvdbClient.GetEpisodeTranslationAsync(ep.Id, languageCode, CancellationToken.None);
-                return (ep.Id, translation);
-            });
-
-            var results = await Task.WhenAll(translationTasks);
-            foreach (var (episodeId, translation) in results)
-            {
-                if (translation != null)
-                {
-                    episodeTranslations[episodeId] = translation;
-                }
-            }
-        }
+        var episodeTranslations = !string.IsNullOrEmpty(languageCode) && tvdbEpisodes.Count > 0
+            ? await FetchEpisodeTranslationsAsync(tvdbEpisodes, languageCode, cancellationToken).ConfigureAwait(false)
+            : new Dictionary<int, TvdbTranslationData>();
 
         // 4. Create Seasons based on ACTUAL episodes (Fix for Structure Issue)
         // Only create seasons that have official episodes we are about to add.
@@ -1636,7 +1669,7 @@ public class SearchResultFactory
                 var episodeNum = episodeDto.IndexNumber ?? 1;
                 // Important: For URL generation, if we have Stremio mapping, we should probably use that?
                 // Actually, Direct URLs usually rely on ID + S/E. 
-                // If the Direct URL template expects "Official" S/E (like for real debrid), we use DTO values.
+                // If the Direct URL template expects "Official" S/E (e.g., for external HTTP stream providers), we use DTO values.
                 // If it expects source S/E, we might be in trouble. 
                 // But typically Direct mode uses TVDB/Official conventions.
                 
@@ -1948,8 +1981,8 @@ public class SearchResultFactory
                     // Store mapping so we can resolve MediaSource ID -> Episode ID later
                     _itemCache.StoreMediaSourceMapping(sourceId, dto.Id);
 
-                    _logger.LogDebug("[Mediarow] Built stream URL for '{Name}' ({Track}): {Url}, SourceId={SourceId}",
-                        dto.Name, track, streamUrl, sourceId);
+                    _logger.LogDebug("[Mediarow] Built stream source for '{Name}' ({Track}): SourceId={SourceId}",
+                        dto.Name, track, sourceId);
 
                     return new MediaSourceInfo
                     {
@@ -2035,16 +2068,16 @@ public class SearchResultFactory
         // Get absolute episode number if available
         var absoluteEpisode = episodeProviderIds.GetValueOrDefault("AbsoluteNumber", "");
 
-        // Build URL by replacing placeholders
+        // Build URL by replacing placeholders with URL-encoded values
         var url = template
-            .Replace("{imdb}", seriesProviderIds.GetValueOrDefault("Imdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{tvdb}", seriesProviderIds.GetValueOrDefault("Tvdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{anilist}", seriesProviderIds.GetValueOrDefault("AniList", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{tmdb}", seriesProviderIds.GetValueOrDefault("Tmdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{season}", season.ToString(), StringComparison.OrdinalIgnoreCase)
-            .Replace("{episode}", episodeNum.ToString(), StringComparison.OrdinalIgnoreCase)
-            .Replace("{absolute}", absoluteEpisode, StringComparison.OrdinalIgnoreCase)
-            .Replace("{audio}", audioTrack.ToLowerInvariant(), StringComparison.OrdinalIgnoreCase)
+            .Replace("{imdb}", Uri.EscapeDataString(seriesProviderIds.GetValueOrDefault("Imdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{tvdb}", Uri.EscapeDataString(seriesProviderIds.GetValueOrDefault("Tvdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{anilist}", Uri.EscapeDataString(seriesProviderIds.GetValueOrDefault("AniList", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{tmdb}", Uri.EscapeDataString(seriesProviderIds.GetValueOrDefault("Tmdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{season}", season.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
+            .Replace("{episode}", episodeNum.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
+            .Replace("{absolute}", Uri.EscapeDataString(absoluteEpisode), StringComparison.OrdinalIgnoreCase)
+            .Replace("{audio}", Uri.EscapeDataString(audioTrack.ToLowerInvariant()), StringComparison.OrdinalIgnoreCase)
             .Replace("{title}", Uri.EscapeDataString(episode.Name ?? ""), StringComparison.OrdinalIgnoreCase);
 
         // Handle {id} placeholder - use preferred ID based on config
@@ -2057,7 +2090,7 @@ public class SearchResultFactory
             PreferredProviderId.AniList => seriesProviderIds.GetValueOrDefault("AniList", ""),
             _ => seriesProviderIds.GetValueOrDefault("Imdb", "")
         };
-        url = url.Replace("{id}", idValue, StringComparison.OrdinalIgnoreCase);
+        url = url.Replace("{id}", Uri.EscapeDataString(idValue), StringComparison.OrdinalIgnoreCase);
 
         return url;
     }
@@ -2162,28 +2195,12 @@ public class SearchResultFactory
                 .GroupBy(e => e.SeasonNumber)
                 .ToDictionary(g => g.Key, g => g.Count());
 
-            // Fetch episode translations in parallel if language override is enabled
-            var episodeTranslations = new Dictionary<int, TvdbTranslationData>();
+            // Fetch episode translations with bounded concurrency if language override is enabled
+            var episodeTranslations = !string.IsNullOrEmpty(languageCode)
+                ? await FetchEpisodeTranslationsAsync(episodes, languageCode, cancellationToken).ConfigureAwait(false)
+                : new Dictionary<int, TvdbTranslationData>();
             if (!string.IsNullOrEmpty(languageCode))
             {
-                _logger.LogDebug("[Mediarow] Fetching translations for {Count} episodes in language {Lang}",
-                    episodes.Count, languageCode);
-
-                var translationTasks = episodes.Select(async ep =>
-                {
-                    var translation = await _tvdbClient.GetEpisodeTranslationAsync(ep.Id, languageCode, cancellationToken);
-                    return (ep.Id, translation);
-                });
-
-                var results = await Task.WhenAll(translationTasks);
-                foreach (var (episodeId, translation) in results)
-                {
-                    if (translation != null)
-                    {
-                        episodeTranslations[episodeId] = translation;
-                    }
-                }
-
                 _logger.LogDebug("[Mediarow] Got translations for {Count}/{Total} episodes",
                     episodeTranslations.Count, episodes.Count);
             }

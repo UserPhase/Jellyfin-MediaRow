@@ -305,7 +305,7 @@ public class PluginDiagnosticsService
             return candidates.Count > 0
                 ? CheckOutcome.Pass($"Found {candidates.Count} playable stream(s).", details)
                 : CheckOutcome.Fail("The addon returned no playable HTTP streams.", details,
-                    "Enable a debrid service or HTTP sources in AIOStreams; torrent-only (P2P) results cannot be played by Jellyfin.");
+                    "Enable playable HTTP stream sources in AIOStreams; non-HTTP/P2P results cannot be played by Jellyfin.");
         }, cancellationToken).ConfigureAwait(false);
 
         if (lookup.Status != DiagnosticStatus.Pass)
@@ -335,7 +335,7 @@ public class PluginDiagnosticsService
                 var expired = results.Any(result => result.Health == StreamHealth.Expired);
                 return CheckOutcome.Fail($"None of the top {tested.Count} stream links answered.", details,
                     expired
-                        ? "The debrid host rejected the links. Check that your debrid subscription is active and the API key in AIOStreams is valid."
+                        ? "The upstream stream host rejected the links. Check that your upstream provider account is active and the credentials in AIOStreams are valid."
                         : "The stream hosts are unreachable from this server. Check outbound connectivity, VPN or firewall rules.");
             }
 

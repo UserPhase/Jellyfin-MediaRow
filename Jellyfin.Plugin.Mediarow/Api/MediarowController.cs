@@ -2,13 +2,17 @@ using System.Text;
 using System.Text.Json;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Mediarow.Configuration;
+using Jellyfin.Plugin.Mediarow.Providers;
 using Jellyfin.Plugin.Mediarow.Services;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
@@ -31,6 +35,9 @@ public class MediarowController : ControllerBase
     private readonly SearchResultFactory? _searchResultFactory;
     private readonly IUserManager? _userManager;
     private readonly ILibraryManager? _libraryManager;
+    private readonly VirtualResumeTracker? _resumeTracker;
+    private readonly BoundedImageCache _imageCache;
+    private readonly DynamicAioStreamsMediaSourceProvider? _nativeAioProvider;
 
     public MediarowController(
         DynamicItemCache itemCache,
@@ -41,11 +48,15 @@ public class MediarowController : ControllerBase
         PlaybackItemResolver playbackResolver,
         IMemoryCache memoryCache,
         UserPermissionGuard guard,
-        SearchResultFactory? searchResultFactory = null, IUserManager? userManager = null, ILibraryManager? libraryManager = null)
+        SearchResultFactory? searchResultFactory = null, IUserManager? userManager = null,
+        ILibraryManager? libraryManager = null, VirtualResumeTracker? resumeTracker = null,
+        BoundedImageCache? imageCache = null,
+        DynamicAioStreamsMediaSourceProvider? nativeAioProvider = null)
     {
         _guard = guard;
         _searchResultFactory = searchResultFactory;
         _userManager = userManager; _libraryManager = libraryManager;
+        _resumeTracker = resumeTracker;
         _itemCache = itemCache;
         _subtitleService = subtitleService;
         _persistenceService = persistenceService;
@@ -53,9 +64,12 @@ public class MediarowController : ControllerBase
         _logger = logger;
         _playbackResolver = playbackResolver;
         _memoryCache = memoryCache;
+        _imageCache = imageCache ?? FallbackImageCache;
+        _nativeAioProvider = nativeAioProvider;
     }
 
-    private const int MaxCachedImageBytes = 2 * 1024 * 1024;
+    private const int MaxCachedImageBytes = BoundedImageCache.DefaultMaxEntryBytes;
+    private static readonly BoundedImageCache FallbackImageCache = new();
     private readonly IMemoryCache _memoryCache;
 
     private PluginConfiguration Config => MediarowPlugin.Instance?.Configuration ?? new PluginConfiguration();
@@ -90,56 +104,90 @@ public class MediarowController : ControllerBase
     /// Get image for a dynamic item.
     /// </summary>
     [HttpGet("Items/{itemId}/Images/Primary")]
+    [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetItemImage(
         [FromRoute] Guid itemId,
         CancellationToken cancellationToken)
     {
-        var imageUrl = _itemCache.GetImageUrl(itemId);
-        if (string.IsNullOrEmpty(imageUrl))
+        if (AuthorizeDynamicAsset(itemId) is { } denial)
         {
-            _logger.LogDebug("[Mediarow] No image URL for item: {ItemId}", itemId);
+            return denial;
+        }
+
+        var imageUrl = _itemCache.GetImageUrl(itemId);
+        if (string.IsNullOrEmpty(imageUrl) || !OutboundHttpSecurity.TryValidateUri(imageUrl, out var initialUri))
+        {
+            _logger.LogDebug("[Mediarow] No valid image URL for item: {ItemId}", itemId);
             return NotFound();
         }
 
         // Posters rarely change; let the browser reuse them and keep recent ones in memory for other clients.
         Response.Headers.CacheControl = "private, max-age=86400";
-        var imageCacheKey = "dynamic-image:" + imageUrl;
-        if (_memoryCache.TryGetValue<(byte[] Data, string ContentType)>(imageCacheKey, out var cachedImage))
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
+        Response.Headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+        var imageCacheKey = "dynamic-image:" + initialUri.AbsoluteUri;
+        if (_imageCache.TryGet(imageCacheKey, out var cachedImage) &&
+            OutboundHttpSecurity.IsAllowedRasterImageContentType(cachedImage.ContentType))
         {
             return File(cachedImage.Data, cachedImage.ContentType);
         }
 
         try
         {
-            var client = _httpClientFactory.CreateClient();
-            using var response = await client.GetAsync(imageUrl, cancellationToken);
+            using var client = _httpClientFactory.CreateClient(OutboundHttpSecurity.ImageClientName);
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var (response, _) = await OutboundHttpSecurity.SendWithValidatedRedirectsAsync(
+                client,
+                initialUri,
+                (uri, _) => new HttpRequestMessage(HttpMethod.Get, uri),
+                OutboundHttpSecurity.ImageRequestTimeout,
+                cancellationToken).ConfigureAwait(false);
 
-            if (!response.IsSuccessStatusCode)
+            using (response)
             {
-                _logger.LogInformation("[Mediarow] Failed to fetch image for item {ItemId}: {Status}",
-                    itemId, response.StatusCode);
-                Response.Headers.CacheControl = "no-store";
-                return NotFound();
-            }
-
-            var contentType = response.Content.Headers.ContentType?.MediaType ?? "image/jpeg";
-            var imageData = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-            if (imageData.Length <= MaxCachedImageBytes)
-            {
-                _memoryCache.Set(imageCacheKey, (imageData, contentType), new MemoryCacheEntryOptions
+                if (!response.IsSuccessStatusCode)
                 {
-                    SlidingExpiration = TimeSpan.FromHours(1),
-                    AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(12)
-                });
-            }
+                    _logger.LogInformation("[Mediarow] Failed to fetch image for item {ItemId}: {Status}",
+                        itemId, response.StatusCode);
+                    Response.Headers.CacheControl = "no-store";
+                    return NotFound();
+                }
 
-            return File(imageData, contentType);
+                var contentType = response.Content.Headers.ContentType?.MediaType;
+                if (!OutboundHttpSecurity.IsAllowedRasterImageContentType(contentType))
+                {
+                    _logger.LogWarning("[Mediarow] Rejected unsupported image content type '{ContentType}' for item {ItemId}",
+                        contentType ?? "none", itemId);
+                    Response.Headers.CacheControl = "no-store";
+                    return NotFound();
+                }
+
+                var imageData = await OutboundHttpSecurity.ReadBoundedBytesAsync(
+                    response.Content,
+                    OutboundHttpSecurity.MaxImageBytes,
+                    OutboundHttpSecurity.ImageRequestTimeout,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (imageData.Length <= MaxCachedImageBytes)
+                {
+                    _imageCache.Set(
+                        imageCacheKey,
+                        imageData,
+                        contentType!,
+                        TimeSpan.FromHours(1),
+                        TimeSpan.FromHours(12));
+                }
+
+                return File(imageData, contentType!);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _logger.LogError(ex, "[Mediarow] Error fetching image for item {ItemId}", itemId);
+            _logger.LogWarning("[Mediarow] Error fetching image for item {ItemId} ({ErrorType})", itemId, ex.GetType().Name);
             Response.Headers.CacheControl = "no-store";
             return NotFound();
         }
@@ -149,13 +197,21 @@ public class MediarowController : ControllerBase
     /// Get subtitle for a dynamic item in WebVTT format.
     /// </summary>
     [HttpGet("Subtitles/{itemId}/{languageCode}.vtt")]
+    [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetSubtitleVtt(
         [FromRoute] Guid itemId,
         [FromRoute] string languageCode,
         CancellationToken cancellationToken)
     {
+        if (AuthorizeDynamicAsset(itemId) is { } denial)
+        {
+            return denial;
+        }
+
         var content = await _subtitleService.GetSubtitleContentAsync(itemId, languageCode, cancellationToken);
         if (content == null)
         {
@@ -166,6 +222,7 @@ public class MediarowController : ControllerBase
         _logger.LogDebug("[Mediarow] Serving VTT subtitle: {ItemId}, {Language}, ContentLength={Length}",
             itemId, languageCode, content.Length);
 
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
         return Content(content, "text/vtt", Encoding.UTF8);
     }
 
@@ -174,13 +231,21 @@ public class MediarowController : ControllerBase
     /// Used by Jellyfin web player for custom subtitle rendering.
     /// </summary>
     [HttpGet("Subtitles/{itemId}/{languageCode}.js")]
+    [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetSubtitleJs(
         [FromRoute] Guid itemId,
         [FromRoute] string languageCode,
         CancellationToken cancellationToken)
     {
+        if (AuthorizeDynamicAsset(itemId) is { } denial)
+        {
+            return denial;
+        }
+
         var content = await _subtitleService.GetSubtitleContentAsync(itemId, languageCode, cancellationToken);
         if (content == null)
         {
@@ -194,7 +259,32 @@ public class MediarowController : ControllerBase
         _logger.LogDebug("[Mediarow] Serving JS subtitle: {ItemId}, {Language}, ContentLength={Length}",
             itemId, languageCode, trackEventsJson.Length);
 
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
         return Content(trackEventsJson, "application/json", Encoding.UTF8);
+    }
+
+    private IActionResult? AuthorizeDynamicAsset(Guid itemId)
+    {
+        var access = _guard.Resolve(User);
+        if (!access.Succeeded)
+        {
+            return access.Failure == UserAccessFailure.Unauthenticated ? Unauthorized() : Forbid();
+        }
+
+        var session = access.Context!;
+        var cached = _itemCache.GetItem(itemId);
+        if (cached != null && !_guard.CanView(session, cached))
+        {
+            return NotFound();
+        }
+
+        var native = _libraryManager?.GetItemById(itemId);
+        if (native != null && !CanViewNative(session, native, cached?.Type ?? native.GetBaseItemKind()))
+        {
+            return NotFound();
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -212,8 +302,8 @@ public class MediarowController : ControllerBase
         CancellationToken cancellationToken)
     {
         if (!TryAuthorizeItem(itemId, out var session, out var item, out var denial)) return denial;
-        // Check if persistence is enabled
-        if (!Config.EnablePersistence)
+        // Check if plugin and persistence are enabled
+        if (!Config.Enabled || !Config.EnablePersistence)
         {
             _logger.LogWarning("[Mediarow] Persistence is not enabled");
             return BadRequest(new { Error = "Persistence is not enabled in plugin settings" });
@@ -290,26 +380,83 @@ public class MediarowController : ControllerBase
         [FromRoute] Guid itemId,
         CancellationToken cancellationToken)
     {
-        if (!TryAuthorizeItem(itemId, out var session, out var item, out var denial)) return denial;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var context = ControllerContext?.HttpContext;
+        var playId = PlaybackTrace.ForRequest(context, itemId);
+        PlaybackTrace.Remember(itemId, playId);
+        IActionResult? result = null;
+        try
+        {
+            result = await ResolvePlaybackItemCoreAsync(itemId, cancellationToken).ConfigureAwait(false);
+            if (result is OkObjectResult { Value: { } value } &&
+                value.GetType().GetProperty("ItemId")?.GetValue(value) is Guid resolvedId)
+            {
+                PlaybackTrace.Remember(resolvedId, playId);
+            }
 
-        if (item.Type != BaseItemKind.Movie && item.Type != BaseItemKind.Series)
+            return result;
+        }
+        finally
+        {
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            PlaybackTrace.AddServerTiming(context, "mr-resolve", elapsed);
+            _logger.LogDebug("[Mediarow] Play {PlayId}: resolve playback item {ItemId} returned {Status} in {Elapsed:F2} ms",
+                playId, itemId, (result as IStatusCodeActionResult)?.StatusCode?.ToString() ?? (result == null ? "error" : "200"), elapsed);
+        }
+    }
+
+    private async Task<IActionResult> ResolvePlaybackItemCoreAsync(Guid itemId, CancellationToken cancellationToken)
+    {
+        if (!TryAuthorizeItem(itemId, out var session, out var item, out var denial, recoverResumeSnapshot: true))
+            return denial;
+        if (item.Type == BaseItemKind.Episode)
+            return await ResolveEpisodePlaybackAsync(item, session, cancellationToken).ConfigureAwait(false);
+
+        if (item.Type is not (BaseItemKind.Movie or BaseItemKind.Series))
         {
             return BadRequest(new { Error = $"Cannot resolve playback for item type: {item.Type}" });
         }
 
+        if (item.Type == BaseItemKind.Movie && _itemCache.GetItem(itemId) == null &&
+            _libraryManager?.GetItemById(itemId) is Movie savedMovie)
+            return CanViewNative(session, savedMovie, BaseItemKind.Movie)
+                ? Ok(new { ItemId = savedMovie.Id, Resolved = true })
+                : NotFound();
+
         if (Config.StreamProvider == StreamProvider.None)
         {
+            if (_itemCache.GetItem(itemId) == null)
+            {
+                var existing = _persistenceService.FindExistingLibraryItem(item);
+                if (existing == null)
+                    return Accepted(new { Resolved = false, Message = "This saved title is unavailable. Find it in Search and try opening it again." });
+                if (!CanViewNative(session, existing, item.Type)) return NotFound();
+                return Ok(new { ItemId = existing.Id, Resolved = true });
+            }
             return Ok(new { ItemId = item.Id, Resolved = true, BrowseOnly = true });
         }
 
         try
         {
+            if (item.Type == BaseItemKind.Movie)
+            {
+                _nativeAioProvider?.PrefetchMovieStreams(item.ProviderIds?.GetValueOrDefault("Imdb"));
+            }
+
             item = await EnrichForAuthorizationAsync(item, cancellationToken);
+            if (item.Type == BaseItemKind.Movie)
+            {
+                _nativeAioProvider?.PrefetchMovieStreams(item.ProviderIds?.GetValueOrDefault("Imdb"));
+            }
+
             var before = _guard.Resolve(User, session.UserId);
             if (!before.Succeeded || !_guard.CanView(before.Context!, item)) return NotFound();
             var existing = _persistenceService.FindExistingLibraryItem(item);
             if (existing != null && !CanViewNative(before.Context!, existing, item.Type)) return NotFound();
-            var resolved = await _playbackResolver.ResolveAsync(PrivateCopy(item), cancellationToken).ConfigureAwait(false);
+            var resolved = await _playbackResolver.ResolveAsync(
+                PrivateCopy(item),
+                cancellationToken,
+                alreadyEnriched: _searchResultFactory != null).ConfigureAwait(false);
             // Policies can change during preparation, and an existing native match may belong to a hidden library.
             var current = _guard.Resolve(User, session.UserId);
             if (!current.Succeeded || !_guard.CanView(current.Context!, _itemCache.GetItem(itemId) ?? item) ||
@@ -321,14 +468,131 @@ public class MediarowController : ControllerBase
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
         {
-            _logger.LogWarning("[Mediarow] Cannot resolve playback item {Id}: {Reason}", itemId, ex.Message);
-            return BadRequest(new { Error = ex.Message });
+            _logger.LogWarning("[Mediarow] Cannot resolve playback item {Id} ({ErrorType})", itemId, ex.GetType().Name);
+            return BadRequest(new { Error = "This title cannot be prepared for playback. Check Mediarow persistence, metadata, and library settings." });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException)
         {
             _logger.LogWarning("[Mediarow] Playback item creation failed for {Id} ({ErrorType})", itemId, ex.GetType().Name);
             return StatusCode(502, new { Error = "The title could not be prepared. Check metadata-provider connectivity and persistent-folder permissions." });
         }
+    }
+
+    private async Task<IActionResult> ResolveEpisodePlaybackAsync(BaseItemDto item, UserSessionContext session, CancellationToken cancellationToken)
+    {
+        if (_libraryManager?.GetItemById(item.Id) is Episode exact)
+        {
+            if (!CanViewNative(session, exact, BaseItemKind.Episode) ||
+                (_libraryManager.GetItemById(exact.SeriesId) is Series parent && !CanViewNative(session, parent, BaseItemKind.Series)))
+                return NotFound();
+            if (!exact.IsMissingEpisode) return Ok(new { ItemId = exact.Id, Resolved = true });
+        }
+
+        var series = FindEpisodeSeries(item);
+        if (series != null && !CanViewNative(session, series, BaseItemKind.Series)) return NotFound();
+
+        if (series == null &&
+            Config.StreamProvider == StreamProvider.AIOStreams &&
+            Config.EnablePersistence &&
+            item.ParentIndexNumber is int &&
+            item.IndexNumber is int &&
+            FindVirtualParentSeries(item) is { } virtualParent)
+        {
+            if (!_guard.CanView(session, virtualParent))
+            {
+                return NotFound();
+            }
+
+            try
+            {
+                var enrichedParent = await EnrichForAuthorizationAsync(virtualParent, cancellationToken).ConfigureAwait(false);
+                var before = _guard.Resolve(User, session.UserId);
+                if (!before.Succeeded || !_guard.CanView(before.Context!, enrichedParent)) return NotFound();
+
+                series = await _playbackResolver.ResolveAsync(
+                    PrivateCopy(enrichedParent),
+                    cancellationToken,
+                    alreadyEnriched: _searchResultFactory != null).ConfigureAwait(false) as Series;
+
+                var current = _guard.Resolve(User, session.UserId);
+                if (!current.Succeeded || (series != null && !CanViewNative(current.Context!, series, BaseItemKind.Series)))
+                {
+                    return NotFound();
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException or HttpRequestException)
+            {
+                _logger.LogWarning("[Mediarow] Could not materialize parent series for episode {Id} ({ErrorType})", item.Id, ex.GetType().Name);
+            }
+        }
+
+        if (_libraryManager != null && series != null && item.ParentIndexNumber is int season && item.IndexNumber is int number)
+        {
+            var matches = _libraryManager.GetItemList(new InternalItemsQuery
+            {
+                ParentId = series.Id, Recursive = true, IncludeItemTypes = [BaseItemKind.Episode]
+            }).OfType<Episode>().Where(episode => !episode.IsMissingEpisode && episode.SeriesId == series.Id &&
+                episode.ParentIndexNumber == season && episode.IndexNumber == number).ToArray();
+            var visible = matches.FirstOrDefault(episode => CanViewNative(session, episode, BaseItemKind.Episode));
+            if (visible != null) return Ok(new { ItemId = visible.Id, Resolved = true });
+            if (matches.Length != 0) return NotFound();
+        }
+
+        return Accepted(new { Resolved = false, Message = "This episode is not available in your library yet. Try again after the library scan, or open the series from Search and select the episode." });
+    }
+
+    private BaseItemDto? FindVirtualParentSeries(BaseItemDto episode)
+    {
+        if (episode.SeriesId is Guid seriesId && seriesId != Guid.Empty &&
+            _itemCache.GetItem(seriesId) is { Type: BaseItemKind.Series } cached)
+        {
+            return cached;
+        }
+
+        var providerIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var provider in new[] { "Imdb", "Tvdb", "Tmdb", "AniList" })
+        {
+            if (episode.ProviderIds?.GetValueOrDefault("Series" + provider) is { Length: > 0 } id)
+            {
+                providerIds[provider] = id;
+            }
+        }
+
+        if (providerIds.Count == 0)
+        {
+            return null;
+        }
+
+        return new BaseItemDto
+        {
+            Id = episode.SeriesId is Guid sid && sid != Guid.Empty ? sid : Guid.NewGuid(),
+            Type = BaseItemKind.Series,
+            Name = episode.SeriesName,
+            ProviderIds = providerIds
+        };
+    }
+
+    private Series? FindEpisodeSeries(BaseItemDto item)
+    {
+        if (item.SeriesId is Guid seriesId && seriesId != Guid.Empty)
+        {
+            if (_libraryManager?.GetItemById(seriesId) is Series native) return native;
+            if (_itemCache.GetItem(seriesId) is { Type: BaseItemKind.Series } cached &&
+                _persistenceService.FindExistingLibraryItem(cached) is Series matched)
+                return matched;
+        }
+
+        var providerIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var provider in new[] { "Imdb", "Tvdb", "Tmdb", "AniList" })
+        {
+            if (item.ProviderIds?.GetValueOrDefault("Series" + provider) is { Length: > 0 } id)
+                providerIds[provider] = id;
+        }
+        return _persistenceService.FindExistingLibraryItem(new BaseItemDto { Type = BaseItemKind.Series, ProviderIds = providerIds }) as Series;
     }
 
     private async Task<BaseItemDto> EnrichForAuthorizationAsync(BaseItemDto item, CancellationToken cancellationToken)
@@ -357,7 +621,8 @@ public class MediarowController : ControllerBase
             (_userManager == null || user != null && item.IsVisibleStandalone(user));
     }
 
-    private bool TryAuthorizeItem(Guid itemId, out UserSessionContext session, out BaseItemDto item, out IActionResult denial)
+    private bool TryAuthorizeItem(Guid itemId, out UserSessionContext session, out BaseItemDto item, out IActionResult denial,
+        bool recoverResumeSnapshot = false)
     {
         session = null!;
         item = null!;
@@ -368,13 +633,14 @@ public class MediarowController : ControllerBase
         if (!access.Succeeded)
         { denial = access.Failure == UserAccessFailure.Unauthenticated ? Unauthorized() : Forbid(); return false; }
         session = access.Context!;
-        var cached = _itemCache.GetItem(itemId);
-        if (cached == null || !_guard.CanView(session, cached))
+        var candidate = _itemCache.GetItem(itemId) ??
+            (recoverResumeSnapshot ? _resumeTracker?.GetTrackedItem(session.UserId, itemId) : null);
+        if (candidate == null || !_guard.CanView(session, candidate))
         { denial = NotFound(); return false; }
         var native = _libraryManager?.GetItemById(itemId);
-        if (native != null && !CanViewNative(session, native, cached.Type))
+        if (native != null && !CanViewNative(session, native, candidate.Type))
         { denial = NotFound(); return false; }
-        item = cached;
+        item = candidate;
         denial = null!;
         return true;
     }

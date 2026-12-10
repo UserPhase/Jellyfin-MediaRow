@@ -47,6 +47,12 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
 
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
+        if (MediarowPlugin.Instance?.Configuration is { Enabled: false })
+        {
+            await next();
+            return;
+        }
+
         ControllerActionDescriptor? descriptor = context.ActionDescriptor as ControllerActionDescriptor;
         var isPlaybackReport = descriptor?.ControllerName == "Playstate" &&
             descriptor.ActionName is "ReportPlaybackProgress" or "ReportPlaybackStopped" or "OnPlaybackProgress" or "OnPlaybackStopped";
@@ -148,7 +154,7 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
         {
             _resumeTracker.SaveResumeTicks(userId, itemId, ticks);
         }
-        _logger.LogInformation("[Mediarow] Saved virtual resume position for item {ItemId}, user {UserId}, ticks {Ticks}, Cached {Cached}",
+        _logger.LogDebug("[Mediarow] Saved virtual resume position for item {ItemId}, user {UserId}, ticks {Ticks}, Cached {Cached}",
             itemId, userId, ticks, _itemCache.HasItem(itemId));
     }
 

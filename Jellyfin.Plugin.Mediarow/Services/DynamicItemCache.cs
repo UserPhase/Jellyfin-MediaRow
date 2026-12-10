@@ -50,16 +50,16 @@ public class DynamicItemCache
         var itemKey = $"{ItemPrefix}{item.Id}";
         _cache.Set(itemKey, item.UserData == null ? item : VirtualItemProjection.WithoutUserData(item), _cacheDuration);
 
-        if (!string.IsNullOrEmpty(imageUrl))
+        if (OutboundHttpSecurity.TryValidateUri(imageUrl, out var validImage))
         {
             var imageKey = $"{ImagePrefix}{item.Id}";
-            _cache.Set(imageKey, imageUrl, _cacheDuration);
+            _cache.Set(imageKey, validImage.AbsoluteUri, _cacheDuration);
         }
 
-        if (!string.IsNullOrEmpty(backdropUrl))
+        if (OutboundHttpSecurity.TryValidateUri(backdropUrl, out var validBackdrop))
         {
             var backdropKey = $"{BackdropPrefix}{item.Id}";
-            _cache.Set(backdropKey, backdropUrl, _cacheDuration);
+            _cache.Set(backdropKey, validBackdrop.AbsoluteUri, _cacheDuration);
         }
 
         _logger.LogDebug("[DynamicItemCache] Stored item: {Name} ({Id}), HasImage: {HasImage}, HasBackdrop: {HasBackdrop}",
@@ -108,8 +108,13 @@ public class DynamicItemCache
     /// </summary>
     public void StoreLogoUrl(Guid itemId, string logoUrl)
     {
+        if (!OutboundHttpSecurity.TryValidateUri(logoUrl, out var validLogo))
+        {
+            return;
+        }
+
         var key = $"{LogoPrefix}{itemId}";
-        _cache.Set(key, logoUrl, _cacheDuration);
+        _cache.Set(key, validLogo.AbsoluteUri, _cacheDuration);
         _logger.LogDebug("[DynamicItemCache] Stored logo URL for item {ItemId}", itemId);
     }
 
@@ -294,8 +299,8 @@ public class DynamicItemCache
         var key = $"{AIOStreamsPrefix}{mediaSourceId}";
         var mapping = new AIOStreamsMapping { ItemId = itemId, StreamUrl = streamUrl, Filename = filename };
         _cache.Set(key, mapping, _cacheDuration);
-        _logger.LogDebug("[DynamicItemCache] Stored AIOStreams mapping: {MediaSourceId} -> Item {ItemId}, URL {StreamUrl}",
-            mediaSourceId, itemId, streamUrl);
+        _logger.LogDebug("[DynamicItemCache] Stored AIOStreams mapping: {MediaSourceId} -> Item {ItemId}",
+            mediaSourceId, itemId);
     }
 
     /// <summary>

@@ -124,6 +124,38 @@ public sealed class StremioCatalogProviderTests
     }
 
     [Fact]
+    public async Task ConcurrentMetadataRequestsShareAFetchAndIsolateAddonCaches()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        using var handler = new Handler(async request =>
+        {
+            Interlocked.Increment(ref requests);
+            await gate.Task;
+            var name = request.RequestUri!.Host == "catalog.test" ? "First addon" : "Second addon";
+            var body = $$"""{"meta":{"id":"tt0000001","type":"movie","name":"{{name}}"} }""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        });
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var factory = new ClientFactory(handler);
+        var provider = new TestProvider(factory, cache, "https://catalog.test");
+        using var caller = new CancellationTokenSource();
+        var cancelled = provider.GetMovieDetailsAsync("tt0000001", caller.Token);
+        var waiting = provider.GetMovieDetailsAsync("tt0000001");
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        gate.SetResult();
+        Assert.Equal("First addon", (await waiting)!.Name);
+        Assert.Equal(1, requests);
+
+        var other = new TestProvider(factory, cache, "https://other.test");
+        Assert.Equal("Second addon", (await other.GetMovieDetailsAsync("tt0000001"))!.Name);
+        provider.InvalidateMeta("movie", "tt0000001");
+        Assert.Equal("First addon", (await provider.GetMovieDetailsAsync("tt0000001"))!.Name);
+        Assert.Equal(3, requests);
+    }
+
+    [Fact]
     public async Task Search_FallsBackToConventionalSearchCatalog()
     {
         var requests = new List<string>();

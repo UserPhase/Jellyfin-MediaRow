@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using Jellyfin.Data.Enums;
 using Jellyfin.Data;
 using Jellyfin.Plugin.Mediarow.Configuration;
@@ -62,6 +64,7 @@ public class StreamController : ControllerBase
         if (CheckAccess(movie) is { } denied) return denied;
 
         // Build stream URL from template
+        var template = Config.DirectMovieUrlTemplate;
         var streamUrl = BuildMovieStreamUrl(movie);
         if (string.IsNullOrEmpty(streamUrl))
         {
@@ -69,8 +72,14 @@ public class StreamController : ControllerBase
             return BadRequest("No movie stream URL template configured");
         }
 
+        if (!TryValidateRedirectUrl(template, streamUrl, out var redirectUri))
+        {
+            _logger.LogWarning("[Mediarow] Rejected invalid movie redirect URL for {ItemId}", movie.Id);
+            return BadRequest("Invalid movie stream redirect URL");
+        }
+
         _logger.LogDebug("[Mediarow] Redirecting movie {ItemId}", movie.Id);
-        return Redirect(streamUrl);
+        return Redirect(redirectUri.AbsoluteUri);
     }
 
     /// <summary>
@@ -108,6 +117,7 @@ public class StreamController : ControllerBase
         }
 
         if (CheckAccess(episodeItem) is { } deniedEpisode) return deniedEpisode;
+        var template = Config.DirectTvUrlTemplate;
         var streamUrl = BuildTvStreamUrl(episodeItem, series, season, episode);
         if (string.IsNullOrEmpty(streamUrl))
         {
@@ -115,8 +125,14 @@ public class StreamController : ControllerBase
             return BadRequest("No TV stream URL template configured");
         }
 
+        if (!TryValidateRedirectUrl(template, streamUrl, out var redirectUri))
+        {
+            _logger.LogWarning("[Mediarow] Rejected invalid TV redirect URL for {ItemId}", episodeItem.Id);
+            return BadRequest("Invalid TV stream redirect URL");
+        }
+
         _logger.LogDebug("[Mediarow] Redirecting episode {ItemId}", episodeItem.Id);
-        return Redirect(streamUrl);
+        return Redirect(redirectUri.AbsoluteUri);
     }
 
     /// <summary>
@@ -154,6 +170,13 @@ public class StreamController : ControllerBase
         }
 
         if (CheckAccess(episodeItem) is { } deniedEpisode) return deniedEpisode;
+        if (!IsValidAudioTrack(audio))
+        {
+            _logger.LogWarning("[Mediarow] Rejected invalid anime audio track for {ItemId}", episodeItem.Id);
+            return BadRequest("Invalid audio track");
+        }
+
+        var template = Config.DirectAnimeUrlTemplate;
         var streamUrl = BuildAnimeStreamUrl(episodeItem, series, episode, audio);
         if (string.IsNullOrEmpty(streamUrl))
         {
@@ -161,8 +184,14 @@ public class StreamController : ControllerBase
             return BadRequest("No anime stream URL template configured");
         }
 
+        if (!TryValidateRedirectUrl(template, streamUrl, out var redirectUri))
+        {
+            _logger.LogWarning("[Mediarow] Rejected invalid anime redirect URL for {ItemId}", episodeItem.Id);
+            return BadRequest("Invalid anime stream redirect URL");
+        }
+
         _logger.LogDebug("[Mediarow] Redirecting anime episode {ItemId}", episodeItem.Id);
-        return Redirect(streamUrl);
+        return Redirect(redirectUri.AbsoluteUri);
     }
 
     private IActionResult? CheckAccess(BaseItem item)
@@ -244,10 +273,10 @@ public class StreamController : ControllerBase
         var preferredId = GetPreferredId(providerIds, Config.MoviePreferredId);
 
         return template
-            .Replace("{id}", preferredId ?? "", StringComparison.OrdinalIgnoreCase)
-            .Replace("{imdb}", providerIds.GetValueOrDefault("Imdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{tmdb}", providerIds.GetValueOrDefault("Tmdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{title}", Uri.EscapeDataString(movie.Name ?? ""), StringComparison.OrdinalIgnoreCase);
+            .Replace("{id}", EncodeTemplateValue(preferredId), StringComparison.OrdinalIgnoreCase)
+            .Replace("{imdb}", EncodeTemplateValue(providerIds.GetValueOrDefault("Imdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{tmdb}", EncodeTemplateValue(providerIds.GetValueOrDefault("Tmdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{title}", EncodeTemplateValue(movie.Name), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -267,13 +296,13 @@ public class StreamController : ControllerBase
         var preferredId = GetPreferredId(seriesProviderIds, Config.TvShowPreferredId);
 
         return template
-            .Replace("{id}", preferredId ?? "", StringComparison.OrdinalIgnoreCase)
-            .Replace("{imdb}", seriesProviderIds.GetValueOrDefault("Imdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{tvdb}", seriesProviderIds.GetValueOrDefault("Tvdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{tmdb}", seriesProviderIds.GetValueOrDefault("Tmdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{season}", season.ToString(), StringComparison.OrdinalIgnoreCase)
-            .Replace("{episode}", episodeNumber.ToString(), StringComparison.OrdinalIgnoreCase)
-            .Replace("{title}", Uri.EscapeDataString(episode.Name ?? ""), StringComparison.OrdinalIgnoreCase);
+            .Replace("{id}", EncodeTemplateValue(preferredId), StringComparison.OrdinalIgnoreCase)
+            .Replace("{imdb}", EncodeTemplateValue(seriesProviderIds.GetValueOrDefault("Imdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{tvdb}", EncodeTemplateValue(seriesProviderIds.GetValueOrDefault("Tvdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{tmdb}", EncodeTemplateValue(seriesProviderIds.GetValueOrDefault("Tmdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{season}", season.ToString(CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
+            .Replace("{episode}", episodeNumber.ToString(CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
+            .Replace("{title}", EncodeTemplateValue(episode.Name), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -294,18 +323,81 @@ public class StreamController : ControllerBase
         var preferredId = GetPreferredId(seriesProviderIds, Config.AnimePreferredId);
 
         // Get absolute episode number if available
-        var absoluteNumber = episodeProviderIds.GetValueOrDefault("AbsoluteNumber", episodeNumber.ToString());
+        var absoluteNumber = episodeProviderIds.GetValueOrDefault("AbsoluteNumber", episodeNumber.ToString(CultureInfo.InvariantCulture));
 
         return template
-            .Replace("{id}", preferredId ?? "", StringComparison.OrdinalIgnoreCase)
-            .Replace("{imdb}", seriesProviderIds.GetValueOrDefault("Imdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{tvdb}", seriesProviderIds.GetValueOrDefault("Tvdb", ""), StringComparison.OrdinalIgnoreCase)
-            .Replace("{anilist}", seriesProviderIds.GetValueOrDefault("AniList", ""), StringComparison.OrdinalIgnoreCase)
+            .Replace("{id}", EncodeTemplateValue(preferredId), StringComparison.OrdinalIgnoreCase)
+            .Replace("{imdb}", EncodeTemplateValue(seriesProviderIds.GetValueOrDefault("Imdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{tvdb}", EncodeTemplateValue(seriesProviderIds.GetValueOrDefault("Tvdb", "")), StringComparison.OrdinalIgnoreCase)
+            .Replace("{anilist}", EncodeTemplateValue(seriesProviderIds.GetValueOrDefault("AniList", "")), StringComparison.OrdinalIgnoreCase)
             .Replace("{season}", "1", StringComparison.OrdinalIgnoreCase)
-            .Replace("{episode}", episodeNumber.ToString(), StringComparison.OrdinalIgnoreCase)
-            .Replace("{absolute}", absoluteNumber, StringComparison.OrdinalIgnoreCase)
-            .Replace("{audio}", audio ?? "sub", StringComparison.OrdinalIgnoreCase)
-            .Replace("{title}", Uri.EscapeDataString(episode.Name ?? ""), StringComparison.OrdinalIgnoreCase);
+            .Replace("{episode}", episodeNumber.ToString(CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
+            .Replace("{absolute}", EncodeTemplateValue(absoluteNumber), StringComparison.OrdinalIgnoreCase)
+            .Replace("{audio}", EncodeTemplateValue(audio), StringComparison.OrdinalIgnoreCase)
+            .Replace("{title}", EncodeTemplateValue(episode.Name), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static readonly Regex SafeAudioTrackPattern = new("^[A-Za-z0-9_-]{1,32}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex TemplatePlaceholderPattern = new(@"\{[A-Za-z0-9_]+\}", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    internal static bool IsValidAudioTrack(string? audio) =>
+        !string.IsNullOrWhiteSpace(audio) && SafeAudioTrackPattern.IsMatch(audio);
+
+    internal static string EncodeTemplateValue(string? value) =>
+        Uri.EscapeDataString(value ?? string.Empty);
+
+    internal static bool TryValidateRedirectUrl(string? template, string? resolvedUrl, out Uri redirectUri)
+    {
+        redirectUri = null!;
+        if (string.IsNullOrWhiteSpace(template) || string.IsNullOrWhiteSpace(resolvedUrl) ||
+            !OutboundHttpSecurity.IsHeaderValueSafe(template) || !OutboundHttpSecurity.IsHeaderValueSafe(resolvedUrl))
+        {
+            return false;
+        }
+
+        var trimmedTemplate = template.Trim();
+        var schemeSep = trimmedTemplate.IndexOf("://", StringComparison.Ordinal);
+        if (schemeSep <= 0)
+        {
+            return false;
+        }
+
+        var scheme = trimmedTemplate[..schemeSep];
+        if (!scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+            !scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var authorityStart = schemeSep + 3;
+        var authorityEnd = trimmedTemplate.IndexOfAny(['/', '?', '#'], authorityStart);
+        var authority = authorityEnd < 0 ? trimmedTemplate[authorityStart..] : trimmedTemplate[authorityStart..authorityEnd];
+        if (string.IsNullOrWhiteSpace(authority) ||
+            authority.IndexOfAny(['{', '}', '@']) >= 0)
+        {
+            return false;
+        }
+
+        var normalizedTemplate = TemplatePlaceholderPattern.Replace(trimmedTemplate, "placeholder");
+        if (!Uri.TryCreate(normalizedTemplate, UriKind.Absolute, out var templateUri) ||
+            templateUri.Scheme is not ("http" or "https") ||
+            !string.IsNullOrEmpty(templateUri.UserInfo) ||
+            string.IsNullOrWhiteSpace(templateUri.DnsSafeHost))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(resolvedUrl.Trim(), UriKind.Absolute, out var candidateUri) ||
+            candidateUri.Scheme is not ("http" or "https") ||
+            !string.IsNullOrEmpty(candidateUri.UserInfo) ||
+            string.IsNullOrWhiteSpace(candidateUri.DnsSafeHost) ||
+            !OutboundHttpSecurity.IsSameOrigin(templateUri, candidateUri))
+        {
+            return false;
+        }
+
+        redirectUri = candidateUri;
+        return true;
     }
 
     /// <summary>

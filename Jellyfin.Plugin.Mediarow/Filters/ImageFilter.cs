@@ -16,15 +16,18 @@ public class ImageFilter : IAsyncActionFilter, IOrderedFilter
     private readonly DynamicItemCache _itemCache;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<ImageFilter> _logger;
+    private readonly UserPermissionGuard? _guard;
 
     public ImageFilter(
         DynamicItemCache itemCache,
         IHttpClientFactory httpClientFactory,
-        ILogger<ImageFilter> logger)
+        ILogger<ImageFilter> logger,
+        UserPermissionGuard? guard = null)
     {
         _itemCache = itemCache;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
+        _guard = guard;
     }
 
     // Run before other filters
@@ -32,6 +35,12 @@ public class ImageFilter : IAsyncActionFilter, IOrderedFilter
 
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
+        if (MediarowPlugin.Instance?.Configuration is { Enabled: false })
+        {
+            await next();
+            return;
+        }
+
         var controllerName = (context.ActionDescriptor as ControllerActionDescriptor)?.ControllerName;
 
         // Check if this is an image request (Image controller, various Get methods)
@@ -72,31 +81,75 @@ public class ImageFilter : IAsyncActionFilter, IOrderedFilter
             return;
         }
 
-        _logger.LogDebug("[Mediarow] Proxying {ImageType} image for dynamic item {Id} from {Url}",
-            imageTypeObj ?? "Primary", itemId, imageUrl);
+        if (_guard != null && context.HttpContext.User.Identity?.IsAuthenticated == true &&
+            _itemCache.GetItem(itemId) is { } cachedItem)
+        {
+            var access = _guard.Resolve(context.HttpContext.User);
+            if (!access.Succeeded || !_guard.CanView(access.Context!, cachedItem))
+            {
+                context.Result = new NotFoundResult();
+                return;
+            }
+        }
+
+        if (!OutboundHttpSecurity.TryValidateUri(imageUrl, out var initialUri))
+        {
+            _logger.LogWarning("[Mediarow] Rejected invalid or blocked image URL for item {Id}", itemId);
+            context.Result = new NotFoundResult();
+            return;
+        }
+
+        _logger.LogDebug("[Mediarow] Proxying {ImageType} image for dynamic item {Id}",
+            imageTypeObj ?? "Primary", itemId);
 
         try
         {
-            var client = _httpClientFactory.CreateClient();
-            var response = await client.GetAsync(imageUrl, context.HttpContext.RequestAborted);
+            using var client = _httpClientFactory.CreateClient(OutboundHttpSecurity.ImageClientName);
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var (response, _) = await OutboundHttpSecurity.SendWithValidatedRedirectsAsync(
+                client,
+                initialUri,
+                (uri, _) => new HttpRequestMessage(HttpMethod.Get, uri),
+                OutboundHttpSecurity.ImageRequestTimeout,
+                context.HttpContext.RequestAborted).ConfigureAwait(false);
 
-            if (!response.IsSuccessStatusCode)
+            using (response)
             {
-                _logger.LogWarning("[Mediarow] Failed to fetch image: {Status}", response.StatusCode);
-                await next();
-                return;
+                if (!response.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("[Mediarow] Failed to fetch image: {Status}", response.StatusCode);
+                    await next();
+                    return;
+                }
+
+                var contentType = response.Content.Headers.ContentType?.MediaType;
+                if (!OutboundHttpSecurity.IsAllowedRasterImageContentType(contentType))
+                {
+                    _logger.LogWarning("[Mediarow] Rejected unsupported image content type '{ContentType}' for item {Id}",
+                        contentType ?? "none", itemId);
+                    context.Result = new NotFoundResult();
+                    return;
+                }
+
+                var imageData = await OutboundHttpSecurity.ReadBoundedBytesAsync(
+                    response.Content,
+                    OutboundHttpSecurity.MaxImageBytes,
+                    OutboundHttpSecurity.ImageRequestTimeout,
+                    context.HttpContext.RequestAborted).ConfigureAwait(false);
+
+                context.HttpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
+                context.HttpContext.Response.Headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+                context.Result = new FileContentResult(imageData, contentType!);
             }
-
-            var contentType = response.Content.Headers.ContentType?.MediaType ?? "image/jpeg";
-            var imageData = await response.Content.ReadAsByteArrayAsync(context.HttpContext.RequestAborted);
-
-            context.Result = new FileContentResult(imageData, contentType);
+        }
+        catch (OperationCanceledException) when (context.HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[Mediarow] Error fetching image from {Url}", imageUrl);
-            // Let Jellyfin try to handle it (will probably 404)
-            await next();
+            _logger.LogWarning("[Mediarow] Error fetching image for item {Id} ({ErrorType})", itemId, ex.GetType().Name);
+            context.Result = new NotFoundResult();
         }
     }
 }

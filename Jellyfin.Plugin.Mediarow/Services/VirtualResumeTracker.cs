@@ -197,8 +197,11 @@ public sealed class VirtualResumeTracker
     private static BaseItemDto ForUser(BaseItemDto item, UserItemDataDto userData)
     {
         // Snapshots outlive the catalog cache. Detach nested sources/provider dictionaries as well
-        // as UserData so callers cannot mutate either another response or the persisted snapshot.
+        // as UserData so callers cannot mutate either another response or the persisted snapshot,
+        // and strip MediaSources/Path so direct or token-bearing stream URLs are never written to disk.
         var copy = JsonSerializer.Deserialize<BaseItemDto>(JsonSerializer.Serialize(item))!;
+        copy.MediaSources = null;
+        copy.Path = null;
         copy.UserData = VirtualItemProjection.CloneUserData(userData);
         return copy;
     }

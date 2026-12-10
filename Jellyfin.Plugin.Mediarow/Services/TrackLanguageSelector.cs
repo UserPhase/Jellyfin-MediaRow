@@ -18,6 +18,8 @@ public sealed record LanguagePreference(
     bool IsUserSpecific,
     SubtitleMode SubtitleMode = SubtitleMode.WhenNeeded)
 {
+    public IReadOnlyList<string> UnderstoodAudioLanguages { get; init; } = [];
+
     /// <summary>
     /// Languages used to rank AIOStreams releases: the original language first when preferred, then the audio list.
     /// </summary>
@@ -40,7 +42,7 @@ public sealed record LanguagePreference(
 public readonly record struct TrackSelection(int? AudioStreamIndex, int? SubtitleStreamIndex);
 
 /// <summary>
-/// Chooses audio and subtitle tracks from per-user language preferences.
+/// Chooses audio and subtitle tracks from shared or per-user language preferences.
 /// Selection rules adapted from the MIT-licensed Language Failover plugin by Hightmar.
 /// </summary>
 public static partial class TrackLanguageSelector
@@ -64,24 +66,32 @@ public static partial class TrackLanguageSelector
     private static partial Regex CompleteTrackRegex();
 
     /// <summary>
-    /// Resolves the effective preference for a user and title. Series overrides replace the user's lists;
-    /// users without preferences fall back to the global original-language option when <paramref name="useGlobalFallback"/> is set.
+    /// Resolves the effective preference for a user and title. Only configurations without an explicit scope
+    /// can use the legacy AIOStreams fallback when <paramref name="useGlobalFallback"/> is set.
     /// </summary>
     public static LanguagePreference? Resolve(PluginConfiguration config, Guid userId, BaseItem item, bool useGlobalFallback)
     {
         var user = FindUser(config, userId);
-        if (user == null)
+        var shared = config.PlaybackLanguageScope == PlaybackLanguageScope.Everyone;
+        PlaybackLanguagePreference? profile = shared
+            ? config.SharedPlaybackLanguagePreference ?? new PlaybackLanguagePreference
+            {
+                PreferOriginalAudio = config.PreferOriginalLanguageStreams,
+                SubtitleMode = SubtitleMode.Default,
+            }
+            : user;
+        if (profile == null)
         {
-            return useGlobalFallback && config.PreferOriginalLanguageStreams
+            return config.PlaybackLanguageScope == null && useGlobalFallback && config.PreferOriginalLanguageStreams
                 ? new LanguagePreference([], [], true, true, true, false)
                 : null;
         }
 
-        IReadOnlyList<string> audio = user.AudioLanguages ?? [];
-        IReadOnlyList<string> subtitles = user.SubtitleLanguages ?? [];
-        var mode = user.SubtitleMode;
-        var preferOriginal = user.PreferOriginalAudio;
-        if (item is Episode { SeriesId: var seriesId } && seriesId != Guid.Empty)
+        IReadOnlyList<string> audio = profile.AudioLanguages ?? [];
+        IReadOnlyList<string> subtitles = profile.SubtitleLanguages ?? [];
+        var mode = profile.SubtitleMode;
+        var preferOriginal = profile.PreferOriginalAudio;
+        if (user != null && item is Episode { SeriesId: var seriesId } && seriesId != Guid.Empty)
         {
             var match = FindSeriesOverride(user, seriesId);
             if (match != null)
@@ -95,20 +105,30 @@ public static partial class TrackLanguageSelector
 
         audio = Clean(audio);
         subtitles = Clean(subtitles);
+        var understoodAudio = Clean(profile.UnderstoodAudioLanguages ?? []);
         var subtitlesActive = mode is SubtitleMode.Off or SubtitleMode.ForcedOnly ||
-            (mode is SubtitleMode.WhenNeeded or SubtitleMode.Always && subtitles.Count > 0);
+            (mode is SubtitleMode.WhenNeeded or SubtitleMode.Always && subtitles.Count > 0) ||
+            (mode == SubtitleMode.WhenNeeded && understoodAudio.Count > 0);
         if (!preferOriginal && audio.Count == 0 && !subtitlesActive)
         {
             return null;
         }
 
         return new LanguagePreference(audio, subtitles, preferOriginal,
-            user.PreferNonForcedSubtitles, user.PreferForcedWhenAudioMatches, true, mode);
+            profile.PreferNonForcedSubtitles, profile.PreferForcedWhenAudioMatches, user != null, mode)
+        {
+            UnderstoodAudioLanguages = understoodAudio
+        };
     }
 
     /// <summary>Finds the enabled preference for a user.</summary>
     public static UserLanguagePreference? FindUser(PluginConfiguration config, Guid userId)
     {
+        if (config.PlaybackLanguageScope == PlaybackLanguageScope.Everyone)
+        {
+            return null;
+        }
+
         var key = userId.ToString("N");
         return config.UserLanguagePreferences?.FirstOrDefault(preference =>
             preference.Enabled && string.Equals(preference.UserId?.Replace("-", string.Empty, StringComparison.Ordinal), key, StringComparison.OrdinalIgnoreCase));
@@ -125,7 +145,8 @@ public static partial class TrackLanguageSelector
     /// <summary>
     /// Picks audio and subtitle tracks for the preference.
     /// </summary>
-    public static TrackSelection Select(IReadOnlyList<MediaStream> streams, LanguagePreference preference, string? originalLanguage, int? manualAudioIndex = null)
+    public static TrackSelection Select(IReadOnlyList<MediaStream> streams, LanguagePreference preference, string? originalLanguage,
+        int? manualAudioIndex = null, int? defaultAudioIndex = null)
     {
         var audio = streams.Where(stream => stream.Type == MediaStreamType.Audio).ToList();
         MediaStream? chosenAudio = manualAudioIndex is int manual ? audio.FirstOrDefault(stream => stream.Index == manual) : null;
@@ -141,7 +162,8 @@ public static partial class TrackLanguageSelector
         }
 
         chosenAudio ??= SelectByPriority(audio, preference.AudioLanguages, BestOf);
-        var playingAudio = chosenAudio ?? audio.FirstOrDefault(stream => stream.IsDefault) ?? audio.FirstOrDefault();
+        var playingAudio = chosenAudio ?? audio.FirstOrDefault(stream => stream.Index == defaultAudioIndex) ??
+            audio.FirstOrDefault(stream => stream.IsDefault) ?? audio.FirstOrDefault();
         return new TrackSelection(chosenAudio?.Index, SelectSubtitle(streams, preference, LanguageOf(playingAudio)));
     }
 
@@ -221,17 +243,17 @@ public static partial class TrackLanguageSelector
                 return SelectByPriority(subtitles, languages, matches => PickSubtitle(matches, preference))?.Index;
         }
 
-        if (languages.Count == 0)
+        var understoodAudio = preference.UnderstoodAudioLanguages;
+        var understandsAudio = audioLanguage != null && IndexOf(understoodAudio, audioLanguage) >= 0;
+        if (understoodAudio.Count == 0 && audioLanguage != null)
         {
-            return null;
+            // Keep the existing subtitle-priority rule until the user sets an explicit list.
+            var audioPriority = IndexOf(languages, audioLanguage);
+            understandsAudio = audioPriority >= 0 && !languages.Take(audioPriority).Any(language =>
+                subtitles.Any(stream => LanguageOf(stream) == Normalize(language)));
         }
 
-        var audioPriority = audioLanguage == null ? -1 : IndexOf(languages, audioLanguage);
-        var bestAvailable = Enumerable.Range(0, languages.Count)
-            .FirstOrDefault(index => subtitles.Any(stream => LanguageOf(stream) == Normalize(languages[index])), -1);
-
-        // The viewer understands the audio at least as well as any subtitle on offer.
-        if (audioPriority >= 0 && (bestAvailable < 0 || audioPriority <= bestAvailable))
+        if (understandsAudio)
         {
             var forced = preference.PreferForcedWhenAudioMatches
                 ? subtitles.FirstOrDefault(stream => IsForcedSubtitle(stream) && LanguageOf(stream) == audioLanguage)

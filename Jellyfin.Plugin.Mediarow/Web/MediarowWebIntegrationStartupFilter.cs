@@ -13,44 +13,71 @@ namespace Jellyfin.Plugin.Mediarow.Web;
 /// </summary>
 public sealed class MediarowWebIntegrationStartupFilter : IStartupFilter
 {
+    private static readonly string AssetVersion =
+        typeof(MediarowWebIntegrationStartupFilter).Assembly.GetName().Version?.ToString() ?? "1";
+
     public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
     {
         return applicationBuilder =>
         {
             applicationBuilder.Use(async (context, nextMiddleware) =>
             {
-                if (!IsWebIndexRequest(context.Request))
+                if (!IsWebIndexRequest(context.Request) || !TryGetSafeWebBasePath(context.Request, out string webBasePath))
                 {
                     await nextMiddleware();
                     return;
                 }
 
+                var config = MediarowPlugin.Instance?.Configuration;
+                bool pluginActive = config?.Enabled != false;
+                bool homeRowsActive = pluginActive && config?.EnableHomeRows != false;
+
+                if (!pluginActive)
+                {
+                    ExpireWebClientCookieIfPresent(context, webBasePath);
+                    await nextMiddleware();
+                    return;
+                }
+
+                // Prevent static-file middleware from returning 304 Not Modified without injected assets.
+                context.Request.Headers.Remove("If-None-Match");
+                context.Request.Headers.Remove("If-Modified-Since");
+
                 Stream originalBody = context.Response.Body;
-                string webBasePath = GetWebBasePath(context.Request);
                 await using var buffer = new MemoryStream();
                 context.Response.Body = buffer;
                 try
                 {
                     await nextMiddleware();
                     buffer.Position = 0;
-                    string html = await ReadResponseTextAsync(buffer, context.Response.Headers.ContentEncoding);
+                    string? contentEncoding = context.Response.Headers.ContentEncoding;
+                    bool isHtml = context.Response.StatusCode == StatusCodes.Status200OK &&
+                        (string.IsNullOrEmpty(context.Response.ContentType) ||
+                         context.Response.ContentType.Contains("text/html", StringComparison.OrdinalIgnoreCase));
+                    if (!isHtml || !IsSupportedContentEncoding(contentEncoding))
+                    {
+                        context.Response.Body = originalBody;
+                        await buffer.CopyToAsync(context.Response.Body, context.RequestAborted);
+                        return;
+                    }
+
+                    string html = await ReadResponseTextAsync(buffer, contentEncoding);
                     string updatedHtml = InjectAssets(html, webBasePath);
                     context.Response.Body = originalBody;
-                    byte[] responseBytes = EncodeResponseText(updatedHtml, context.Response.Headers.ContentEncoding);
+                    byte[] responseBytes = EncodeResponseText(updatedHtml, contentEncoding);
+                    context.Response.Headers.Remove("ETag");
+                    context.Response.Headers.Remove("Last-Modified");
                     context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
                     context.Response.Headers.Pragma = "no-cache";
                     context.Response.ContentLength = responseBytes.Length;
-                    if (updatedHtml.Contains("mediarow-home.js", StringComparison.OrdinalIgnoreCase))
+                    if (homeRowsActive && updatedHtml.Contains("mediarow-home.js", StringComparison.OrdinalIgnoreCase))
                     {
                         // Marks clients running the injected rows so they do not also get the app libraries.
-                        context.Response.Cookies.Append(AppLibraryFilter.WebClientCookie, "1", new CookieOptions
-                        {
-                            Path = "/",
-                            HttpOnly = true,
-                            IsEssential = true,
-                            SameSite = SameSiteMode.Lax,
-                            MaxAge = TimeSpan.FromDays(365)
-                        });
+                        context.Response.Cookies.Append(AppLibraryFilter.WebClientCookie, "1", BuildCookieOptions(context, webBasePath, TimeSpan.FromDays(7)));
+                    }
+                    else
+                    {
+                        ExpireWebClientCookieIfPresent(context, webBasePath);
                     }
 
                     await context.Response.Body.WriteAsync(responseBytes, context.RequestAborted);
@@ -65,27 +92,97 @@ public sealed class MediarowWebIntegrationStartupFilter : IStartupFilter
         };
     }
 
-    private static bool IsWebIndexRequest(HttpRequest request)
+    private static CookieOptions BuildCookieOptions(HttpContext context, string webBasePath, TimeSpan? maxAge = null)
     {
-        return request.Method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
-            (request.Path == "/" ||
-             request.Path.Value?.EndsWith("/web/", StringComparison.OrdinalIgnoreCase) == true ||
-             request.Path.Value?.EndsWith("/index.html", StringComparison.OrdinalIgnoreCase) == true);
+        return new CookieOptions
+        {
+            Path = string.IsNullOrEmpty(webBasePath) ? "/" : webBasePath,
+            HttpOnly = true,
+            Secure = context.Request.IsHttps,
+            IsEssential = true,
+            SameSite = SameSiteMode.Lax,
+            MaxAge = maxAge
+        };
     }
 
-    private static string GetWebBasePath(HttpRequest request)
+    private static void ExpireWebClientCookieIfPresent(HttpContext context, string webBasePath)
     {
+        if (!context.Request.Cookies.ContainsKey(AppLibraryFilter.WebClientCookie))
+        {
+            return;
+        }
+
+        context.Response.Cookies.Delete(AppLibraryFilter.WebClientCookie, BuildCookieOptions(context, webBasePath));
+        if (!string.IsNullOrEmpty(webBasePath))
+        {
+            // Also clear any legacy root-scoped cookie left by older versions.
+            context.Response.Cookies.Delete(AppLibraryFilter.WebClientCookie, BuildCookieOptions(context, string.Empty));
+        }
+    }
+
+    private static bool IsWebIndexRequest(HttpRequest request)
+    {
+        if (!request.Method.Equals("GET", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string path = request.Path.Value ?? string.Empty;
+        return path == "/" ||
+               path.Equals("/index.html", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith("/web/", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith("/web/index.html", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryGetSafeWebBasePath(HttpRequest request, out string webBasePath)
+    {
+        webBasePath = string.Empty;
         // Capture the full path before Jellyfin's BaseUrl mapping temporarily changes PathBase.
         string path = request.PathBase.Add(request.Path).ToUriComponent();
+        if (path.StartsWith("//", StringComparison.Ordinal) ||
+            path.Contains("..", StringComparison.Ordinal) ||
+            path.IndexOfAny(['\\', '\r', '\n', '"', '\'', '<', '>']) >= 0)
+        {
+            return false;
+        }
+
+        string candidate = path;
         foreach (string suffix in new[] { "/web/index.html", "/web/", "/index.html" })
         {
-            if (path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            if (candidate.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
             {
-                return path[..^suffix.Length];
+                candidate = candidate[..^suffix.Length];
+                break;
             }
         }
 
-        return path.TrimEnd('/');
+        candidate = candidate.TrimEnd('/');
+        if (candidate.Length == 0)
+        {
+            webBasePath = string.Empty;
+            return true;
+        }
+
+        if (!candidate.StartsWith('/') || candidate.StartsWith("//", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        webBasePath = candidate;
+        return true;
+    }
+
+    private static bool IsSupportedContentEncoding(string? contentEncoding)
+    {
+        if (string.IsNullOrWhiteSpace(contentEncoding))
+        {
+            return true;
+        }
+
+        string normalized = contentEncoding.Trim();
+        return normalized.Equals("gzip", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("br", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("identity", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string InjectAssets(string html, string webBasePath)
@@ -97,10 +194,10 @@ public sealed class MediarowWebIntegrationStartupFilter : IStartupFilter
             return html;
         }
 
-        string cacheKey = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         string assetPath = WebUtility.HtmlEncode(webBasePath + "/Mediarow/Home/");
-        string assets = $"<link rel=\"stylesheet\" href=\"{assetPath}mediarow-home.css?v={cacheKey}\" />" +
-            $"<script defer src=\"{assetPath}mediarow-home.js?v={cacheKey}\"></script>";
+        string version = WebUtility.UrlEncode(AssetVersion);
+        string assets = $"<link rel=\"stylesheet\" href=\"{assetPath}mediarow-home.css?v={version}\" />" +
+            $"<script defer src=\"{assetPath}mediarow-home.js?v={version}\"></script>";
         int index = html.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
         return html.Insert(index, assets);
     }

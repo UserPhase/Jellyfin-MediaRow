@@ -331,7 +331,7 @@ public class StreamRecoveryTests
             {
                 "https://addon.test/secret-token/manifest.json" => """{"name":"AIOStreams","version":"2.0","resources":["stream"]}""",
                 "https://addon.test/secret-token/stream/movie/tt0111161.json" =>
-                    """{"streams":[{"name":"[RD+] A","url":"https://cdn-a.test/k/secret-link.mkv","behaviorHints":{"filename":"a.mkv"}},{"name":"[RD+] B","url":"https://cdn-b.test/b.mkv","behaviorHints":{"filename":"b.mkv"}}]}""",
+                    """{"streams":[{"name":"[CDN+] A","url":"https://cdn-a.test/k/secret-link.mkv","behaviorHints":{"filename":"a.mkv"}},{"name":"[CDN+] B","url":"https://cdn-b.test/b.mkv","behaviorHints":{"filename":"b.mkv"}}]}""",
                 "https://catalog.test/cat-secret/manifest.json" => """{"name":"Cinemeta","resources":["catalog","meta"],"catalogs":[{"id":"top"}]}""",
                 _ => null
             };

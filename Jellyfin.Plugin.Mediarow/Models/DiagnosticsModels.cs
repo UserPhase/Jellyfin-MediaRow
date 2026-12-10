@@ -38,6 +38,6 @@ public sealed record DiagnosticsOptions
     /// <summary>Runs ffprobe against a real stream (slowest check, typically 3-15 seconds).</summary>
     public bool ProbeStream { get; init; } = true;
 
-    /// <summary>Title used for the stream checks. The Shawshank Redemption is on every debrid service.</summary>
+    /// <summary>Title used for the stream checks (a widely cataloged sample IMDb ID).</summary>
     public string ImdbId { get; init; } = "tt0111161";
 }

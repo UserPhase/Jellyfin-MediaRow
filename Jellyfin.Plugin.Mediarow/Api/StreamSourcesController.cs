@@ -27,6 +27,7 @@ public sealed class StreamSourcesController(
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status502BadGateway)]
+    [ProducesResponseType(StatusCodes.Status504GatewayTimeout)]
     public async Task<ActionResult<StreamRefreshResponse>> Refresh(Guid itemId, CancellationToken cancellationToken)
     {
         var access = guard.Resolve(User);
@@ -51,6 +52,10 @@ public sealed class StreamSourcesController(
                 sources.Count,
                 DateTimeOffset.UtcNow,
                 sources.Select(source => new StreamSourceSummary(source.Id, source.Name)).ToList());
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.GatewayTimeout)
+        {
+            return StatusCode(StatusCodes.Status504GatewayTimeout, new { Error = "AIOStreams lookup timed out. Retry or check the addon connection." });
         }
         catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or IOException)
         {

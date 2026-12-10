@@ -1,13 +1,16 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Mediarow.Api;
 using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Extensions;
 using Jellyfin.Plugin.Mediarow.Models;
 using Jellyfin.Plugin.Mediarow.Services;
+using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
@@ -26,7 +29,8 @@ namespace Jellyfin.Plugin.Mediarow.Providers;
 public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
 {
     private const int MaxBackgroundProbes = 3;
-    private readonly ConcurrentDictionary<string, Lazy<Task<MediaInfo>>> _probes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<byte[]>>> _probes = new(StringComparer.Ordinal);
+    private readonly ConditionalWeakTable<MediaSourceInfo, PendingRelay> _pendingRelays = new();
     private readonly IAIOStreamsClient _client;
     private readonly ILibraryManager _libraryManager;
     private readonly IMediaEncoder _encoder;
@@ -67,31 +71,217 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
             return;
         }
 
-        _ = _client.GetMovieStreamsAsync(imdbId).ContinueWith(
-            task => _logger.LogDebug("[Mediarow] Stream prefetch failed ({ErrorType})", task.Exception?.InnerException?.GetType().Name),
-            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        _ = PrefetchAsync(new StreamTitle(imdbId));
     }
 
-    public bool IsMediarowItem(BaseItem item)
+    /// <summary>
+    /// Starts a background AIOStreams lookup for a persisted episode (e.g., top Next Up episode) so pressing Play
+    /// hits the warm cache.
+    /// </summary>
+    public void PrefetchEpisodeStreams(BaseItem? item)
     {
-        if (item.Path?.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) != true || !File.Exists(item.Path))
+        if (item is not Episode episode || Config.StreamProvider != StreamProvider.AIOStreams || !_client.IsConfigured)
         {
-            return false;
+            return;
         }
 
         try
         {
-            return StrmMarker.IsMarker(File.ReadAllText(item.Path).Trim());
+            if (GetStreamTitle(episode) is { } title)
+            {
+                _ = PrefetchAsync(title);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Missing IMDb ID on non-AIOStreams or incomplete item; ignore during best-effort prefetch.
+        }
+    }
+
+    /// <summary>
+    /// Starts a background AIOStreams lookup for the first regular episode of a persisted series when its detail page opens.
+    /// </summary>
+    public void PrefetchSeriesFirstEpisodeStreams(Series? series)
+    {
+        if (series == null || Config.StreamProvider != StreamProvider.AIOStreams || !_client.IsConfigured)
+        {
+            return;
+        }
+
+        var episodes = _libraryManager.GetItemsResult(new InternalItemsQuery
+        {
+            ParentId = series.Id,
+            Recursive = true,
+            IncludeItemTypes = [BaseItemKind.Episode]
+        }).Items;
+
+        var first = episodes
+            .OfType<Episode>()
+            .Where(episode => !episode.IsMissingEpisode)
+            .OrderBy(episode => episode.ParentIndexNumber is null or <= 0 ? int.MaxValue : episode.ParentIndexNumber.Value)
+            .ThenBy(episode => episode.IndexNumber ?? int.MaxValue)
+            .FirstOrDefault();
+
+        if (first != null)
+        {
+            PrefetchEpisodeStreams(first);
+        }
+    }
+
+    /// <summary>
+    /// Starts a non-blocking background AIOStreams lookup for the next episode (season, episode + 1)
+    /// so credits/Up Next transitions hit the warm stream cache.
+    /// </summary>
+    public void PrefetchNextEpisodeStreams(BaseItem? currentItem)
+    {
+        if (currentItem is not Episode current ||
+            Config.StreamProvider != StreamProvider.AIOStreams ||
+            !_client.IsConfigured ||
+            current.SeriesId == Guid.Empty ||
+            current.ParentIndexNumber is not int season ||
+            current.IndexNumber is not int episodeNumber ||
+            episodeNumber < 1)
+        {
+            return;
+        }
+
+        var nextEpisodeNumber = episodeNumber + 1;
+        var episodes = _libraryManager.GetItemsResult(new InternalItemsQuery
+        {
+            ParentId = current.SeriesId,
+            Recursive = true,
+            IncludeItemTypes = [BaseItemKind.Episode]
+        }).Items;
+
+        var nextEpisode = episodes
+            .OfType<Episode>()
+            .FirstOrDefault(ep => !ep.IsMissingEpisode &&
+                ep.ParentIndexNumber == season &&
+                ep.IndexNumber == nextEpisodeNumber);
+        if (nextEpisode != null)
+        {
+            PrefetchEpisodeStreams(nextEpisode);
+            return;
+        }
+
+        if (ReadMarker(current) != null &&
+            _libraryManager.GetItemById(current.SeriesId)?.GetProviderId("Imdb") is { Length: > 0 } imdbId &&
+            imdbId.StartsWith("tt", StringComparison.Ordinal))
+        {
+            _ = PrefetchAsync(new StreamTitle(imdbId, season, nextEpisodeNumber));
+        }
+    }
+
+    private async Task PrefetchAsync(StreamTitle title)
+    {
+        try
+        {
+            await _resolver.PrefetchAsync(title, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or ArgumentException)
+        {
+            _logger.LogDebug("[Mediarow] Stream prefetch failed ({ErrorType})", ex.GetType().Name);
+        }
+    }
+
+    /// <summary>Returns warm source choices for a detail page, or starts a lookup without waiting for it.</summary>
+    internal MediaSourceInfo[]? GetDetailSources(BaseItem item)
+    {
+        if (GetStreamTitle(item) is not { } title)
+        {
+            return null;
+        }
+
+        var cached = _resolver.GetCachedResolution(item.Id, title, PreferredSourceLanguages(item));
+        if (cached == null)
+        {
+            _ = PrefetchAsync(title);
+            return null;
+        }
+
+        // Mirror Jellyfin's SetKeyProperties for details displayed without running all media-source providers.
+        var prefix = GetType().FullName!.GetMD5().ToString("N", CultureInfo.InvariantCulture) + "_";
+        var sources = new MediaSourceInfo[cached.Candidates.Count];
+        for (var i = 0; i < sources.Length; i++)
+        {
+            var source = CreateSource(item, title, cached.Candidates[i], registerRelay: false);
+            source.OpenToken = prefix + source.OpenToken;
+            sources[i] = source;
+        }
+
+        if (sources.Length > 0 && !HlsProbeService.LooksLikeOneTimeTokenUrl(cached.Candidates[0].Url))
+        {
+            WarmProbe(sources[0]);
+        }
+
+        return sources;
+    }
+
+    internal sealed record PlaybackSources(Guid ItemId, IReadOnlyList<MediaSourceInfo> Sources)
+    {
+        public PlaybackProbe? Probe;
+    }
+
+    internal sealed record PlaybackProbe(string SourceId, Task<MediaInfo> Result);
+
+    public bool IsMediarowItem(BaseItem item) => ReadMarker(item) != null;
+
+    private sealed record CachedMarker(DateTime LastWriteUtc, long Length, string? Marker);
+
+    private string? ReadMarker(BaseItem item)
+    {
+        var path = item.Path;
+        if (path?.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            return null;
+        }
+
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return null;
+            }
+
+            var lastWriteUtc = info.LastWriteTimeUtc;
+            var length = info.Length;
+            var cacheKey = "mediarow-marker:" + path;
+            if (_cache != null &&
+                _cache.TryGetValue<CachedMarker>(cacheKey, out var cached) &&
+                cached != null &&
+                cached.LastWriteUtc == lastWriteUtc &&
+                cached.Length == length)
+            {
+                return cached.Marker;
+            }
+
+            var raw = File.ReadAllText(path).Trim();
+            var marker = StrmMarker.IsMarker(raw) ? raw : null;
+            _cache?.Set(cacheKey, new CachedMarker(lastWriteUtc, length, marker), new MemoryCacheEntryOptions
+            {
+                SlidingExpiration = TimeSpan.FromMinutes(2),
+                AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(10)
+            });
+            return marker;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _logger.LogWarning("[Mediarow] Cannot read stream marker for item {Id} ({ErrorType})", item.Id, ex.GetType().Name);
-            return false;
+            return null;
         }
     }
 
     public Task<IEnumerable<MediaSourceInfo>> GetMediaSources(BaseItem item, CancellationToken cancellationToken)
-        => GetMediaSourcesAsync(item, false, cancellationToken);
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_httpContextAccessor?.HttpContext?.Features.Get<PlaybackSources>() is { } prepared && prepared.ItemId == item.Id)
+        {
+            return Task.FromResult<IEnumerable<MediaSourceInfo>>(prepared.Sources);
+        }
+
+        return GetMediaSourcesAsync(item, false, cancellationToken);
+    }
 
     /// <summary>
     /// Lists the AIOStreams sources of a title. <paramref name="forceRefresh"/> bypasses the cached addon response
@@ -106,9 +296,14 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         }
 
         var resolution = await _resolver.ResolveAsync(item.Id, title, PreferredSourceLanguages(item), forceRefresh, cancellationToken).ConfigureAwait(false);
-        var sources = resolution.Candidates.Select(candidate => CreateSource(item, title, candidate)).ToList();
-        _logger.LogInformation("[Mediarow] Found {Count} playable AIOStreams candidates for item {Id}{Refreshed}",
-            sources.Count, item.Id, resolution.Refreshed ? " (refreshed)" : string.Empty);
+        var sources = new MediaSourceInfo[resolution.Candidates.Count];
+        for (var i = 0; i < sources.Length; i++)
+        {
+            sources[i] = CreateSource(item, title, resolution.Candidates[i]);
+        }
+
+        _logger.LogDebug("[Mediarow] Found {Count} playable AIOStreams candidates for item {Id}{Refreshed}",
+            sources.Length, item.Id, resolution.Refreshed ? " (refreshed)" : string.Empty);
         return sources;
     }
 
@@ -127,7 +322,7 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
     private StreamTitle? GetStreamTitle(BaseItem item)
     {
         if (Config.StreamProvider != StreamProvider.AIOStreams || !_client.IsConfigured ||
-            item is not (Movie or Episode) || !IsMediarowItem(item))
+            item is not (Movie or Episode) || ReadMarker(item) is not { } marker)
         {
             return null;
         }
@@ -148,7 +343,7 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
 
         if (item is Episode selectedEpisode)
         {
-            var numbering = GetEpisodeNumbers(selectedEpisode, File.ReadAllText(item.Path));
+            var numbering = GetEpisodeNumbers(selectedEpisode, marker);
             return new StreamTitle(imdbId, numbering.Season, numbering.Episode);
         }
 
@@ -158,18 +353,21 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
     private IReadOnlyList<string> PreferredSourceLanguages(BaseItem item) =>
         CurrentLanguagePreference(item)?.SourceLanguages(item.GetInheritedOriginalLanguage()) ?? [];
 
-    private MediaSourceInfo CreateSource(BaseItem item, StreamTitle title, StreamCandidate candidate)
+    private sealed record PendingRelay(Guid ItemId, StreamTitle Title, StreamCandidate Candidate);
+
+    private MediaSourceInfo CreateSource(BaseItem item, StreamTitle title, StreamCandidate candidate, bool registerRelay = false)
     {
         _itemCache.StoreAIOStreamsMapping(candidate.SourceId, item.Id, candidate.Url, candidate.Filename);
         // Relayed sources can be re-resolved mid-playback when their signed link expires.
+        // Only register a relay ticket eagerly when opening/probing; unselected list items stay unregistered.
         var relayed = candidate.Headers.Count > 0 || Config.EnableStreamRecovery;
-        return new MediaSourceInfo
+        var source = new MediaSourceInfo
         {
             Id = candidate.SourceId,
             Name = candidate.DisplayName,
             Size = candidate.Size,
-            Path = relayed
-                ? _relay.Register(candidate.Url, candidate.Headers, candidate.Container == "hls", new StreamRecoveryKey(item.Id, title, candidate.StableKey))
+            Path = registerRelay && relayed
+                ? _relay.Register(candidate.Url, candidate.Headers, candidate.Container == "hls", new StreamRecoveryKey(item.Id, title, candidate.StableKey), playId: PlaybackTrace.Recall(item.Id))
                 : candidate.Url,
             Protocol = MediaProtocol.Http,
             Type = MediaSourceType.Default,
@@ -187,6 +385,29 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
             RunTimeTicks = item.RunTimeTicks,
             MediaStreams = []
         };
+        if (!registerRelay && relayed)
+        {
+            _pendingRelays.AddOrUpdate(source, new PendingRelay(item.Id, title, candidate));
+        }
+
+        return source;
+    }
+
+    private void EnsureRelayRegistered(MediaSourceInfo source)
+    {
+        if (_pendingRelays.TryGetValue(source, out var pending))
+        {
+            _pendingRelays.Remove(source);
+            if (!source.Path.StartsWith(_relay.BaseUrl + "/Mediarow/AIOStreams/Source/", StringComparison.OrdinalIgnoreCase))
+            {
+                source.Path = _relay.Register(
+                    pending.Candidate.Url,
+                    pending.Candidate.Headers,
+                    pending.Candidate.Container == "hls",
+                    new StreamRecoveryKey(pending.ItemId, pending.Title, pending.Candidate.StableKey),
+                    playId: PlaybackTrace.Recall(pending.ItemId));
+            }
+        }
     }
 
     public static (int Season, int Episode) GetEpisodeNumbers(Episode episode, string marker)
@@ -230,7 +451,33 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         }
 
         var item = _libraryManager.GetItemById(itemId) ?? throw new InvalidOperationException("The playback item is no longer available.");
+        var openStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        var playId = PlaybackTrace.ForRequest(_httpContextAccessor?.HttpContext, itemId);
+        try
+        {
+            return await OpenMediaSourceCoreAsync(item, itemId, parts[1], playId, openStarted, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("[Mediarow] Play {PlayId}: opening AIOStreams source for item {ItemId} cancelled by the client after {Elapsed:F2} ms",
+                playId, itemId, System.Diagnostics.Stopwatch.GetElapsedTime(openStarted).TotalMilliseconds);
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _logger.LogWarning("[Mediarow] Play {PlayId}: opening AIOStreams source for item {ItemId} failed after {Elapsed:F2} ms ({ErrorType})",
+                playId, itemId, System.Diagnostics.Stopwatch.GetElapsedTime(openStarted).TotalMilliseconds, ex.GetType().Name);
+            throw;
+        }
+    }
+
+    private async Task<ILiveStream> OpenMediaSourceCoreAsync(BaseItem item, Guid itemId, string requestedSourceId, string playId, long openStarted, CancellationToken cancellationToken)
+    {
+        var parts = new[] { itemId.ToString("N"), requestedSourceId };
         var title = GetStreamTitle(item) ?? throw new InvalidOperationException("AIOStreams playback is not available for this title.");
+        var prepared = _httpContextAccessor?.HttpContext?.Features.Get<PlaybackSources>();
+        var preflight = prepared?.ItemId == itemId ? Interlocked.Exchange(ref prepared.Probe, null) : null;
+        var preflightReused = false;
         // Probe the selected file; expired links are refreshed and broken ones fall back to the next candidate.
         var opened = await _resolver.OpenAsync(
             item.Id,
@@ -239,7 +486,15 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
             parts[1],
             async (candidate, token) =>
             {
-                var candidateSource = CreateSource(item, title, candidate);
+                var candidateSource = CreateSource(item, title, candidate, registerRelay: true);
+                if (preflight?.SourceId == candidateSource.Id)
+                {
+                    var result = preflight.Result;
+                    preflight = null; // Recovery can probe this same file again if the first attempt failed.
+                    preflightReused = true;
+                    return (Source: candidateSource, Info: await result.WaitAsync(token).ConfigureAwait(false));
+                }
+
                 return (Source: candidateSource, Info: await ProbeAsync(candidateSource, token).ConfigureAwait(false));
             },
             cancellationToken).ConfigureAwait(false);
@@ -252,7 +507,10 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         source.MediaStreams = info.MediaStreams;
         source.AnalyzeDurationMs = 3000;
         source.MediaAttachments = info.MediaAttachments;
-        source.Container = info.Container;
+        if (!string.IsNullOrWhiteSpace(info.Container))
+        {
+            source.Container = info.Container;
+        }
         source.Formats = info.Formats;
         source.Bitrate = info.Bitrate;
         source.Size = info.Size ?? source.Size;
@@ -260,19 +518,46 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         if (source.RunTimeTicks > 0 && item.RunTimeTicks != source.RunTimeTicks)
         {
             item.RunTimeTicks = source.RunTimeTicks;
-            await _libraryManager.UpdateItemAsync(item, item.GetParent(), ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
+            _ = PersistRuntimeAsync(item);
         }
         source.DefaultAudioStreamIndex = info.MediaStreams.FirstOrDefault(stream => stream.Type == MediaStreamType.Audio)?.Index;
-        if (CurrentLanguagePreference(item) is { } preference &&
-            TrackLanguageSelector.Select(source.MediaStreams, preference, item.GetInheritedOriginalLanguage()).AudioStreamIndex is { } audioIndex)
+        var defaultSub = info.MediaStreams.FirstOrDefault(stream => stream.Type == MediaStreamType.Subtitle && (stream.IsDefault || stream.IsForced));
+        if (defaultSub != null)
         {
-            PreferAudio(source, source.MediaStreams.First(stream => stream.Index == audioIndex));
+            source.DefaultSubtitleStreamIndex = defaultSub.Index;
+        }
+        if (CurrentLanguagePreference(item) is { } preference)
+        {
+            var selection = TrackLanguageSelector.Select(source.MediaStreams, preference, item.GetInheritedOriginalLanguage());
+            if (selection.AudioStreamIndex is { } audioIndex)
+            {
+                PreferAudio(source, source.MediaStreams.First(stream => stream.Index == audioIndex));
+            }
+            if (selection.SubtitleStreamIndex is { } subtitleIndex)
+            {
+                source.DefaultSubtitleStreamIndex = subtitleIndex;
+            }
         }
         source.SupportsDirectPlay = !source.Path.StartsWith(_relay.BaseUrl + "/Mediarow/AIOStreams/Source/", StringComparison.OrdinalIgnoreCase);
         source.RequiresOpening = false;
         source.LiveStreamId = Guid.NewGuid().ToString("N");
         _logger.LogInformation("[Mediarow] Probed selected AIOStreams source {SourceId}: {Count} tracks", source.Id, source.MediaStreams.Count);
-        return new RemoteStream(source);
+        _logger.LogDebug("[Mediarow] Play {PlayId}: opened AIOStreams source {SourceId} for item {ItemId} in {Elapsed:F2} ms (preflightReused={Preflight}, fallback={Fallback}, relay={Relay})",
+            playId, source.Id, itemId, System.Diagnostics.Stopwatch.GetElapsedTime(openStarted).TotalMilliseconds,
+            preflightReused, opened.UsedFallback(parts[1]), !source.SupportsDirectPlay);
+        return new RemoteStream(source, _relay);
+    }
+
+    private async Task PersistRuntimeAsync(BaseItem item)
+    {
+        try
+        {
+            await _libraryManager.UpdateItemAsync(item, item.GetParent(), ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("[Mediarow] Background runtime update skipped for {ItemId} ({ErrorType})", item.Id, ex.GetType().Name);
+        }
     }
 
     /// <summary>
@@ -302,7 +587,16 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
     /// Returns the probed tracks of a source, sharing the cached probe used when the stream opens.
     /// </summary>
     public async Task<IReadOnlyList<MediaStream>> GetProbedStreamsAsync(MediaSourceInfo source, CancellationToken cancellationToken)
-        => (await ProbeAsync(source, cancellationToken).ConfigureAwait(false)).MediaStreams;
+    {
+        var probe = ProbeAsync(source, cancellationToken);
+        var prepared = _httpContextAccessor?.HttpContext?.Features.Get<PlaybackSources>();
+        if (prepared?.Sources.Contains(source) == true)
+        {
+            Volatile.Write(ref prepared.Probe, new PlaybackProbe(source.Id, probe));
+        }
+
+        return (await probe.ConfigureAwait(false)).MediaStreams;
+    }
 
     // The requesting user's language preference; users without one get the global original-language option.
     private LanguagePreference? CurrentLanguagePreference(BaseItem item)
@@ -317,7 +611,7 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
     /// </summary>
     public void WarmProbe(MediaSourceInfo? source)
     {
-        if (source == null || _cache.TryGetValue(ProbeCacheKey(source.Id), out _) ||
+        if (_encoder == null || source == null || _cache.TryGetValue(ProbeCacheKey(source.Id), out _) ||
             _probes.ContainsKey(source.Id) || _probes.Count >= MaxBackgroundProbes)
         {
             return;
@@ -347,16 +641,30 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
             return JsonSerializer.Deserialize<MediaInfo>(cached)!;
         }
 
+        EnsureRelayRegistered(source);
+
         // One shared probe per source: a background warm-up and a Play click reuse the same ffprobe run.
-        var probe = _probes.GetOrAdd(source.Id, _ => new Lazy<Task<MediaInfo>>(() => RunProbeAsync(source, cacheKey)));
-        return await probe.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Lazy<Task<byte[]>>? created = null;
+        created = new Lazy<Task<byte[]>>(
+            () => RunProbeAsync(source, cacheKey, created!),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        var probe = _probes.GetOrAdd(source.Id, created);
+        var result = await probe.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<MediaInfo>(result)!;
     }
 
-    private async Task<MediaInfo> RunProbeAsync(MediaSourceInfo source, string cacheKey)
+    private async Task<byte[]> RunProbeAsync(MediaSourceInfo source, string cacheKey, Lazy<Task<byte[]>> entry)
     {
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            if (_cache.TryGetValue<byte[]>(cacheKey, out var cached) && cached != null)
+            {
+                return cached;
+            }
+
+            var timeoutMs = Math.Clamp(Config.AioStreamsProbeTimeoutMs, 1000, 30000);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             // Server defaults can analyze minutes of a large remote file before returning metadata.
             source.AnalyzeDurationMs = 3000;
             MediaInfo info;
@@ -371,7 +679,7 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
             }
             catch (OperationCanceledException) when (timeout.IsCancellationRequested)
             {
-                throw new HttpRequestException("The selected stream did not respond to probing within 30 seconds. Select another version or retry.");
+                throw new HttpRequestException("The selected stream did not respond within the configured probe timeout. Select another version or retry.");
             }
 
             if (info?.MediaStreams?.Any(stream => stream.Type == MediaStreamType.Video) != true)
@@ -379,17 +687,20 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
                 throw new InvalidOperationException("The selected stream could not be probed as a video.");
             }
 
-            // A source ID is a hash of the exact stream URL and headers, so its tracks do not change.
-            _cache.Set(cacheKey, JsonSerializer.SerializeToUtf8Bytes(info), TimeSpan.FromHours(6));
-            return info;
+            // Stable source IDs identify the file across signed URL renewals.
+            var snapshot = JsonSerializer.SerializeToUtf8Bytes(info);
+            _cache.Set(cacheKey, snapshot, TimeSpan.FromHours(6));
+            _logger.LogDebug("[Mediarow] Probed AIOStreams source {SourceId} in {Elapsed:F2} ms",
+                source.Id, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            return snapshot;
         }
         finally
         {
-            _probes.TryRemove(source.Id, out _);
+            _probes.TryRemove(new KeyValuePair<string, Lazy<Task<byte[]>>>(source.Id, entry));
         }
     }
 
-    private sealed class RemoteStream(MediaSourceInfo source) : ILiveStream
+    private sealed class RemoteStream(MediaSourceInfo source, AioStreamsHttpRelay relay) : ILiveStream
     {
         public int ConsumerCount { get; set; } = 1;
         public string OriginalStreamId { get; set; } = source.Id;
@@ -398,7 +709,11 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         public MediaSourceInfo MediaSource { get; set; } = source;
         public string UniqueId { get; } = source.LiveStreamId;
         public Task Open(CancellationToken openCancellationToken) => Task.CompletedTask;
-        public Task Close() => Task.CompletedTask;
+        public Task Close()
+        {
+            relay.RevokeUrl(MediaSource.Path);
+            return Task.CompletedTask;
+        }
         public Stream GetStream() => throw new NotSupportedException("Jellyfin reads the remote HTTP media source.");
         public void Dispose() { }
     }

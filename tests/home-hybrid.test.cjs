@@ -229,7 +229,7 @@ test('poster clicks navigate only to resolved IDs and surface pending or failed 
     let outcome = { ItemId: 'native-movie' };
     const clickContext = vm.createContext({
         resolvePlaybackItem: async () => {
-            if (outcome instanceof Error) throw outcome;
+            if (outcome instanceof Error || outcome instanceof Response) throw outcome;
             return outcome;
         },
         navigateToDetails: (_api, id) => navigations.push(id),
@@ -262,11 +262,50 @@ test('poster clicks navigate only to resolved IDs and surface pending or failed 
     outcome = Object.assign(new Error('Unauthorized'), { status: 401, responseText: '<html>Sign in</html>' });
     await click();
     assert.match(notices.at(-1), /session has expired/);
+    outcome = new Response(JSON.stringify({ Error: 'Metadata provider unavailable.' }), { status: 502 });
+    await click();
+    assert.equal(notices.at(-1), 'Metadata provider unavailable.');
+    outcome = new Response('Try the metadata provider again.', { status: 502 });
+    await click();
+    assert.equal(notices.at(-1), 'Try the metadata provider again.');
     assert.deepEqual(navigations, ['native-movie']);
     assert.equal(card.dataset.mediarowResolving, undefined);
     outcome = { ItemId: 'virtual-movie', BrowseOnly: true };
     await click();
     assert.deepEqual(navigations, ['native-movie', 'virtual-movie']);
+});
+
+test('See All feedback renders inside its dialog header and a successful retry clears it', async () => {
+    const navigation = [];
+    let response = { Resolved: false, Message: 'Waiting for the imported episode.' };
+    let notice;
+    const header = { appendChild(child) { notice = child; } };
+    const panel = { classList: { contains: name => name === 'mediarowSeeAllPanel' },
+        querySelector(selector) { return selector === '.mediarowSeeAllHeader' ? header : notice; } };
+    const card = { parentNode: panel, classList: { contains: () => false }, dataset: {}, setAttribute() {}, removeAttribute() {} };
+    const browser = vm.createContext({
+        document: { createElement: () => ({ setAttribute() {}, remove() { notice = null; } }) },
+        resolvePlaybackItem: async () => {
+            if (response instanceof Response) throw response;
+            return response;
+        },
+        navigateToDetails: (_, id) => navigation.push(id),
+        console: { warn() {} }
+    });
+    vm.runInContext(source.slice(source.indexOf('    function findAncestor('), source.indexOf('    function getApiClient(')) +
+        source.slice(source.indexOf('    function openResolvedDetails('), source.indexOf('    function navigateToDetails(')), browser);
+    const click = () => browser.openResolvedDetails({ preventDefault() {}, currentTarget: card }, {}, { Id: 'virtual' });
+    await click();
+    assert.equal(notice.textContent, 'Waiting for the imported episode.');
+    response = new Response(JSON.stringify({ Error: 'Metadata provider unavailable.' }), { status: 502 });
+    await click();
+    assert.equal(notice.textContent, 'Metadata provider unavailable.');
+    assert.deepEqual(navigation, []);
+    assert.equal(card.dataset.mediarowResolving, undefined);
+    response = { ItemId: 'native' };
+    await click();
+    assert.equal(notice, null);
+    assert.deepEqual(navigation, ['native']);
 });
 
 test('fetch playback resolver retains HTTP status and error response for the UI', async () => {
@@ -293,4 +332,53 @@ test('admin catalog rows sit on Home once, unsuffixed, and do not use a genre sl
     assert.equal(rows.filter(row => row.AdditionalData).length, 6);
     const seriesView = project(withCatalog, ['Movies', 'Series'], 'Series');
     assert.equal(seriesView.find(row => row.Id === 'MediarowCatalog_c1').DisplayTitle, 'Top Rated Horror Movies');
+});
+
+test('poster cards attach the Jellyfin access token to authenticated image URLs', () => {
+    const created = [];
+    const cardContext = vm.createContext({
+        openResolvedDetails: () => {},
+        dismissTitle: () => {},
+        document: {
+            createElement: tag => {
+                const el = { tag, children: [], attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, addEventListener() {}, appendChild(c) { this.children.push(c); } };
+                created.push(el);
+                return el;
+            }
+        }
+    });
+    vm.runInContext(source.slice(source.indexOf('    function createCard('), source.indexOf('    function preferencesUrl(')), cardContext);
+    cardContext.createCard({ getUrl: u => '/jf/' + u, accessToken: () => 'tok-123' }, { Id: 'item-1', Name: 'Movie' }, 0, false);
+    const img = created.find(el => el.tag === 'img');
+    assert.equal(img.src, '/jf/Mediarow/Items/item-1/Images/Primary?api_key=tok-123');
+});
+
+test('attribute selector escaping handles quotes, brackets, and backslashes safely', () => {
+    const selectors = [];
+    const ctx = vm.createContext({
+        createRow: () => null,
+        document: {
+            querySelectorAll: selector => {
+                selectors.push(selector);
+                if (selector === '.mediarowHomeRow') {
+                    return [{
+                        mediarowSection: { Id: 's1' },
+                        mediarowItems: [],
+                        parentNode: { removeChild() {} },
+                        querySelector: s => { selectors.push(s); return null; }
+                    }];
+                }
+                return [];
+            }
+        }
+    });
+    vm.runInContext(
+        source.slice(source.indexOf('    function escapeAttrSelector('), source.indexOf('    function getApiClient(')) +
+        source.slice(source.indexOf('    function removeTitleEverywhere('), source.indexOf('    function dismissTitle(')),
+        ctx
+    );
+    ctx.removeTitleEverywhere({}, 'bad"id\\]');
+    assert.equal(ctx.escapeAttrSelector('bad"id\\]'), 'bad\\"id\\\\]');
+    assert.ok(selectors.includes('[data-mediarow-item="bad\\"id\\\\]"]'));
+    assert.ok(selectors.includes('.mediarowSeeAllCard[data-mediarow-item="bad\\"id\\\\]"]'));
 });

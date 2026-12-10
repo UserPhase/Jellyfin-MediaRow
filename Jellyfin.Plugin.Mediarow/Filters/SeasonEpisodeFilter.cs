@@ -1,8 +1,12 @@
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Extensions;
+using Jellyfin.Plugin.Mediarow.Providers;
 using Jellyfin.Plugin.Mediarow.Services;
 using MediaBrowser.Controller.Dto;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Querying;
@@ -27,6 +31,9 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
     private readonly SeriesResumeResolver _seriesResumeResolver;
     private readonly UserPermissionGuard _guard;
     private readonly ILogger<SeasonEpisodeFilter> _logger;
+    private readonly PlaybackItemResolver? _playbackResolver;
+    private readonly SearchResultFactory? _searchResultFactory;
+    private readonly DynamicAioStreamsMediaSourceProvider? _nativeAioProvider;
 
     public SeasonEpisodeFilter(
         DynamicItemCache itemCache,
@@ -36,7 +43,10 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
         PersistenceService persistenceService,
         SeriesResumeResolver seriesResumeResolver,
         UserPermissionGuard guard,
-        ILogger<SeasonEpisodeFilter> logger)
+        ILogger<SeasonEpisodeFilter> logger,
+        PlaybackItemResolver? playbackResolver = null,
+        SearchResultFactory? searchResultFactory = null,
+        DynamicAioStreamsMediaSourceProvider? nativeAioProvider = null)
     {
         _guard = guard;
         _itemCache = itemCache;
@@ -46,6 +56,9 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
         _persistenceService = persistenceService;
         _seriesResumeResolver = seriesResumeResolver;
         _logger = logger;
+        _playbackResolver = playbackResolver;
+        _searchResultFactory = searchResultFactory;
+        _nativeAioProvider = nativeAioProvider;
     }
 
     private bool TryGetUser(ActionExecutingContext context, out User user)
@@ -143,6 +156,12 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
 
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
+        if (MediarowPlugin.Instance?.Configuration is { Enabled: false })
+        {
+            await next();
+            return;
+        }
+
         var actionName = (context.ActionDescriptor as ControllerActionDescriptor)?.ActionName;
         var controllerName = (context.ActionDescriptor as ControllerActionDescriptor)?.ControllerName;
 
@@ -154,34 +173,45 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
         }
 
         // Handle TvShows controller
-        if (controllerName == "TvShows")
+        if (controllerName == "TvShows" && actionName is "GetSeasons" or "GetEpisodes" or "GetNextUp")
         {
-            // Handle GetSeasons
-            if (actionName == "GetSeasons")
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
             {
-                await HandleGetSeasons(context, next);
-                return;
+                if (actionName == "GetSeasons")
+                {
+                    await HandleGetSeasons(context, next);
+                }
+                else if (actionName == "GetEpisodes")
+                {
+                    await HandleGetEpisodes(context, next);
+                }
+                else
+                {
+                    await HandleGetNextUp(context, next);
+                }
             }
-
-            // Handle GetEpisodes
-            if (actionName == "GetEpisodes")
+            finally
             {
-                await HandleGetEpisodes(context, next);
-                return;
+                _logger.LogDebug("[Mediarow] SeasonEpisodeFilter {Controller}.{Action} completed in {Elapsed:F2} ms (intercepted={Intercepted})",
+                    controllerName, actionName, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds, context.Result != null);
             }
-
-            // Handle GetNextUp - intercept for dynamic series to prevent random episodes showing
-            if (actionName == "GetNextUp")
-            {
-                await HandleGetNextUp(context, next);
-                return;
-            }
+            return;
         }
 
         // Handle Items controller - Android TV uses this endpoint with parentId
         if (controllerName == "Items" && actionName is "GetItems" or "GetItemsByUserIdLegacy")
         {
-            await HandleGetItems(context, next);
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                await HandleGetItems(context, next);
+            }
+            finally
+            {
+                _logger.LogDebug("[Mediarow] SeasonEpisodeFilter {Controller}.{Action} completed in {Elapsed:F2} ms (intercepted={Intercepted})",
+                    controllerName, actionName, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds, context.Result != null);
+            }
             return;
         }
 
@@ -211,8 +241,22 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             return;
         }
 
-        // Get cached seasons
+        var nativeSeries = await TryResolveNativeSeriesAsync(context, seriesItem);
+        if (context.Result != null) return;
+        if (nativeSeries != null)
+        {
+            context.ActionArguments["seriesId"] = nativeSeries.Id;
+            await next();
+            return;
+        }
+
+        // Get cached seasons, enriching cold virtual series on demand.
         var seasons = _itemCache.GetSeasonsForSeries(seriesId);
+        if (seasons == null || seasons.Count == 0)
+        {
+            await EnsureSeriesEnrichedAsync(seriesItem, context.HttpContext.RequestAborted);
+            seasons = _itemCache.GetSeasonsForSeries(seriesId);
+        }
         if (seasons == null || seasons.Count == 0)
         {
             _logger.LogDebug("[Mediarow] No cached seasons for dynamic series {Id}", seriesId);
@@ -254,6 +298,23 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             return;
         }
 
+        var nativeSeries = await TryResolveNativeSeriesAsync(context, seriesItem);
+        if (context.Result != null) return;
+        if (nativeSeries != null)
+        {
+            if (context.ActionArguments.TryGetValue("seasonId", out var virtualSeasonIdObj) &&
+                virtualSeasonIdObj is Guid virtualSeasonId &&
+                _itemCache.GetItem(virtualSeasonId) is { SeriesId: var sId, IndexNumber: int mappedSeason } &&
+                sId == seriesId)
+            {
+                context.ActionArguments.Remove("seasonId");
+                context.ActionArguments["season"] = mappedSeason;
+            }
+            context.ActionArguments["seriesId"] = nativeSeries.Id;
+            await next();
+            return;
+        }
+
         // Get season filter - can be seasonId (Guid) or season (int)
         int? seasonNumber = null;
 
@@ -275,15 +336,16 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             seasonNumber = sn;
         }
 
-        // Get cached episodes
-        List<BaseItemDto>? episodes;
-        if (seasonNumber.HasValue)
+        // Get cached episodes, enriching cold virtual series on demand.
+        List<BaseItemDto>? episodes = seasonNumber.HasValue
+            ? _itemCache.GetEpisodesForSeason(seriesId, seasonNumber.Value)
+            : _itemCache.GetEpisodesForSeries(seriesId);
+        if (episodes == null || episodes.Count == 0)
         {
-            episodes = _itemCache.GetEpisodesForSeason(seriesId, seasonNumber.Value);
-        }
-        else
-        {
-            episodes = _itemCache.GetEpisodesForSeries(seriesId);
+            await EnsureSeriesEnrichedAsync(seriesItem, context.HttpContext.RequestAborted);
+            episodes = seasonNumber.HasValue
+                ? _itemCache.GetEpisodesForSeason(seriesId, seasonNumber.Value)
+                : _itemCache.GetEpisodesForSeries(seriesId);
         }
 
         if (episodes == null || episodes.Count == 0)
@@ -352,7 +414,17 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             return;
         }
 
-        var resumeEpisodes = _seriesResumeResolver.FindResumeEpisodes(user);
+        var nextUpSeriesIds = result.Items
+            .Where(item => item.SeriesId is { } id && id != Guid.Empty)
+            .Select(item => item.SeriesId!.Value)
+            .Distinct()
+            .ToArray();
+        if (nextUpSeriesIds.Length == 0)
+        {
+            return;
+        }
+
+        var resumeEpisodes = _seriesResumeResolver.FindResumeEpisodes(user, nextUpSeriesIds);
         if (resumeEpisodes.Count == 0)
         {
             return;
@@ -379,9 +451,16 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
         var seriesItem = _itemCache.GetItem(seriesId);
         var isDynamic = seriesItem != null && SearchResultFactory.IsDynamicItem(seriesItem);
         if (isDynamic && !CanViewSeries(context, seriesItem!)) return;
-        var librarySeries = isDynamic
-            ? _persistenceService.FindExistingLibraryItem(seriesItem!)
-            : _libraryManager.GetItemById(seriesId);
+        BaseItem? librarySeries;
+        if (isDynamic)
+        {
+            librarySeries = await TryResolveNativeSeriesAsync(context, seriesItem!);
+            if (context.Result != null) return;
+        }
+        else
+        {
+            librarySeries = _libraryManager.GetItemById(seriesId);
+        }
 
         if (librarySeries?.GetBaseItemKind() == BaseItemKind.Series)
         {
@@ -389,9 +468,10 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             {
                 if (!librarySeries.IsVisible(user, false) || !librarySeries.IsVisibleStandalone(user))
                 { context.Result = new NotFoundResult(); return; }
-                var resumeEpisode = _seriesResumeResolver.FindResumeEpisode(user, librarySeries);
+                var resumeEpisode = _seriesResumeResolver?.FindResumeEpisode(user, librarySeries);
                 if (resumeEpisode != null && resumeEpisode.IsVisible(user, false) && resumeEpisode.IsVisibleStandalone(user))
                 {
+                    _nativeAioProvider?.PrefetchEpisodeStreams(resumeEpisode);
                     _logger.LogDebug("[Mediarow] HandleGetNextUp: Returning in-progress episode {Name} for series {Id}", resumeEpisode.Name, librarySeries.Id);
                     context.Result = new OkObjectResult(new QueryResult<BaseItemDto>
                     {
@@ -408,7 +488,15 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
                 context.ActionArguments["seriesId"] = librarySeries.Id;
             }
 
-            await next();
+            var executed = await next();
+            if (executed.Exception == null &&
+                executed.Result is ObjectResult { Value: QueryResult<BaseItemDto> nextUp } &&
+                nextUp.Items is { Count: > 0 } &&
+                _libraryManager.GetItemById(nextUp.Items[0].Id) is Episode nextUpEpisode)
+            {
+                _nativeAioProvider?.PrefetchEpisodeStreams(nextUpEpisode);
+            }
+
             return;
         }
 
@@ -421,12 +509,19 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
 
         _logger.LogDebug("[Mediarow] HandleGetNextUp: Intercepting for dynamic series {Id}", seriesId);
 
-        // For dynamic series, return the first episode of season 1 as "next up"
-        // (since user hasn't watched any episodes yet)
+        // For dynamic series, return the first episode of season 1 as "next up", enriching cold series on demand.
         var episodes = _itemCache.GetEpisodesForSeason(seriesId, 1);
+        if (episodes == null || episodes.Count == 0)
+        {
+            await EnsureSeriesEnrichedAsync(seriesItem!, context.HttpContext.RequestAborted);
+            episodes = _itemCache.GetEpisodesForSeason(seriesId, 1) ?? _itemCache.GetEpisodesForSeries(seriesId);
+        }
         if (episodes != null && episodes.Count > 0)
         {
-            var firstEpisode = VisibleChildren(context, seriesItem!, episodes).OrderBy(e => e.IndexNumber ?? 0).FirstOrDefault();
+            var firstEpisode = VisibleChildren(context, seriesItem!, episodes)
+                .OrderBy(e => e.ParentIndexNumber is null or 0 ? int.MaxValue : e.ParentIndexNumber.Value)
+                .ThenBy(e => e.IndexNumber ?? 0)
+                .FirstOrDefault();
             if (context.Result != null) return;
             if (firstEpisode == null) { context.Result = EmptyResult(); return; }
             _logger.LogDebug("[Mediarow] HandleGetNextUp: Returning first episode {Name} for dynamic series", firstEpisode.Name);
@@ -477,10 +572,40 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             { context.Result ??= new NotFoundResult(); return; }
         }
 
-        // If parent is a series, return seasons
+        // If parent is a series, redirect to native series or return seasons/episodes
         if (parentItem.Type == BaseItemKind.Series)
         {
+            var nativeSeries = await TryResolveNativeSeriesAsync(context, parentItem);
+            if (context.Result != null) return;
+            if (nativeSeries != null)
+            {
+                context.ActionArguments["parentId"] = nativeSeries.Id;
+                await next();
+                return;
+            }
+
+            var includeTypes = context.ActionArguments.TryGetValue("includeItemTypes", out var includeObj) && includeObj is BaseItemKind[] types
+                ? types
+                : Array.Empty<BaseItemKind>();
+            bool wantsEpisodesOnly = includeTypes.Contains(BaseItemKind.Episode) && !includeTypes.Contains(BaseItemKind.Season);
+
             var seasons = _itemCache.GetSeasonsForSeries(parentId);
+            if (seasons == null || seasons.Count == 0)
+            {
+                await EnsureSeriesEnrichedAsync(parentItem, context.HttpContext.RequestAborted);
+                seasons = _itemCache.GetSeasonsForSeries(parentId);
+            }
+
+            if (wantsEpisodesOnly)
+            {
+                var allEpisodes = _itemCache.GetEpisodesForSeries(parentId);
+                if (allEpisodes != null && allEpisodes.Count > 0)
+                {
+                    SetChildrenResult(context, parentItem, allEpisodes);
+                    return;
+                }
+            }
+
             if (seasons != null && seasons.Count > 0)
             {
                 _logger.LogDebug("[Mediarow] Items/GetItems: Returning {Count} seasons for dynamic series {Id}",
@@ -491,7 +616,7 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             }
         }
 
-        // If parent is a season, return episodes
+        // If parent is a season, redirect to native season or return cached/enriched virtual episodes
         if (parentItem.Type == BaseItemKind.Season)
         {
             // Get the series ID and season number
@@ -500,7 +625,42 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
 
             if (seriesId != Guid.Empty && seasonNumber.HasValue)
             {
+                var seriesItem = _itemCache.GetItem(seriesId);
+                if (seriesItem != null)
+                {
+                    var nativeSeries = await TryResolveNativeSeriesAsync(context, seriesItem);
+                    if (context.Result != null) return;
+                    if (nativeSeries != null)
+                    {
+                        var nativeSeason = _libraryManager.GetItemsResult(new InternalItemsQuery
+                            {
+                                ParentId = nativeSeries.Id,
+                                IncludeItemTypes = [BaseItemKind.Season]
+                            }).Items
+                            .FirstOrDefault(season => season.IndexNumber == seasonNumber.Value);
+                        if (nativeSeason != null)
+                        {
+                            if (TryGetUser(context, out var user) &&
+                                (!nativeSeason.IsVisible(user, false) || !nativeSeason.IsVisibleStandalone(user)))
+                            {
+                                context.Result = new NotFoundResult();
+                                return;
+                            }
+
+                            context.ActionArguments["parentId"] = nativeSeason.Id;
+                            await next();
+                            return;
+                        }
+                    }
+                }
+
                 var episodes = _itemCache.GetEpisodesForSeason(seriesId, seasonNumber.Value);
+                if ((episodes == null || episodes.Count == 0) && seriesItem != null)
+                {
+                    await EnsureSeriesEnrichedAsync(seriesItem, context.HttpContext.RequestAborted);
+                    episodes = _itemCache.GetEpisodesForSeason(seriesId, seasonNumber.Value);
+                }
+
                 if (episodes != null && episodes.Count > 0)
                 {
                     _logger.LogDebug("[Mediarow] Items/GetItems: Returning {Count} episodes for dynamic season {SeasonNum} of series {SeriesId}",
@@ -519,5 +679,84 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             Items = Array.Empty<BaseItemDto>(),
             TotalRecordCount = 0
         });
+    }
+
+    private async Task<BaseItem?> TryResolveNativeSeriesAsync(ActionExecutingContext context, BaseItemDto seriesItem)
+    {
+        var config = MediarowPlugin.Instance?.Configuration;
+        var shouldMaterialize = config?.StreamProvider == StreamProvider.AIOStreams &&
+            config.EnablePersistence &&
+            _playbackResolver != null;
+
+        var existing = _persistenceService.FindExistingLibraryItem(seriesItem);
+        if (existing?.GetBaseItemKind() == BaseItemKind.Series)
+        {
+            if (TryGetUser(context, out var user) &&
+                (!existing.IsVisible(user, false) || !existing.IsVisibleStandalone(user)))
+            {
+                context.Result = new NotFoundResult();
+                return null;
+            }
+
+            if (!shouldMaterialize)
+            {
+                return existing;
+            }
+        }
+
+        if (!shouldMaterialize)
+        {
+            return null;
+        }
+
+        try
+        {
+            var resolved = await _playbackResolver!.ResolveAsync(seriesItem, context.HttpContext.RequestAborted);
+            if (resolved == null)
+            {
+                context.Result = new ObjectResult(new { Error = "The title is waiting for the Jellyfin library scan. Retry shortly." }) { StatusCode = 409 };
+                return null;
+            }
+
+            if (TryGetUser(context, out var user) &&
+                (!resolved.IsVisible(user, false) || !resolved.IsVisibleStandalone(user)))
+            {
+                context.Result = new NotFoundResult();
+                return null;
+            }
+
+            return resolved;
+        }
+        catch (OperationCanceledException) when (context.HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException or HttpRequestException)
+        {
+            _logger.LogWarning("[Mediarow] Cannot prepare series {Id} ({ErrorType})", seriesItem.Id, ex.GetType().Name);
+            context.Result = new ObjectResult(new { Error = "The title could not be prepared. Check persistence, library folders, and metadata settings." }) { StatusCode = 502 };
+            return null;
+        }
+    }
+
+    private async Task EnsureSeriesEnrichedAsync(BaseItemDto seriesItem, CancellationToken cancellationToken)
+    {
+        if (_searchResultFactory == null || _itemCache.GetEpisodesForSeries(seriesItem.Id) is { Count: > 0 })
+        {
+            return;
+        }
+
+        try
+        {
+            await _searchResultFactory.EnrichSeriesDtoAsync(seriesItem, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException)
+        {
+            _logger.LogWarning("[Mediarow] Could not enrich cold virtual series {Id} ({ErrorType})", seriesItem.Id, ex.GetType().Name);
+        }
     }
 }

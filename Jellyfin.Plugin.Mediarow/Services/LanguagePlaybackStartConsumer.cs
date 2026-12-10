@@ -1,6 +1,8 @@
 using System.Globalization;
 using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Filters;
+using Jellyfin.Plugin.Mediarow.Providers;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Events;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
@@ -19,7 +21,8 @@ public sealed class LanguagePlaybackStartConsumer(
     IMemoryCache cache,
     ISessionManager sessionManager,
     IMediaSourceManager mediaSourceManager,
-    ILogger<LanguagePlaybackStartConsumer> logger) : IEventConsumer<PlaybackStartEventArgs>
+    ILogger<LanguagePlaybackStartConsumer> logger,
+    DynamicAioStreamsMediaSourceProvider? nativeAioProvider = null) : IEventConsumer<PlaybackStartEventArgs>
 {
     // TV clients revert track commands sent while the player is still initializing.
     public TimeSpan PlayerInitDelay { get; init; } = TimeSpan.FromSeconds(1.5);
@@ -31,8 +34,24 @@ public sealed class LanguagePlaybackStartConsumer(
     public Task OnEvent(PlaybackStartEventArgs eventArgs)
     {
         var config = Config ?? MediarowPlugin.Instance?.Configuration;
-        if (config is not { CorrectTracksAfterPlaybackStart: true } || eventArgs.Item == null ||
-            eventArgs.Session == null || eventArgs.Users is not { Count: > 0 })
+        if (config is not { Enabled: true } || eventArgs.Item == null)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (eventArgs.Item is Episode startingEpisode)
+        {
+            nativeAioProvider?.PrefetchNextEpisodeStreams(startingEpisode);
+        }
+
+        var playId = PlaybackTrace.Recall(eventArgs.Item.Id) ?? "-";
+        var playMode = FormatPlayMode(eventArgs.Session?.PlayState?.PlayMethod);
+        var sincePlaybackInfo = PlaybackTrace.SincePlaybackInfoMs(eventArgs.Item.Id);
+        logger.LogDebug("[Mediarow] Play {PlayId}: playback started for item {ItemId} ({Type}) mode={PlayMode} sincePlaybackInfoMs={SincePlaybackInfo}",
+            playId, eventArgs.Item.Id, eventArgs.Item.GetType().Name, playMode,
+            sincePlaybackInfo.HasValue ? sincePlaybackInfo.Value.ToString("F2", CultureInfo.InvariantCulture) : "n/a");
+
+        if (!config.CorrectTracksAfterPlaybackStart || eventArgs.Session == null || eventArgs.Users is not { Count: > 0 })
         {
             return Task.CompletedTask;
         }
@@ -54,9 +73,14 @@ public sealed class LanguagePlaybackStartConsumer(
 
     public async Task CorrectAsync(PlaybackStartEventArgs eventArgs, PluginConfiguration config)
     {
+        if (!config.Enabled || !config.CorrectTracksAfterPlaybackStart)
+        {
+            return;
+        }
+
         var item = eventArgs.Item;
         var userId = eventArgs.Users[0].Id;
-        if (!cache.TryGetValue<TrackDecision>(TrackDecision.CacheKey(userId, item.Id), out var decision) || decision == null)
+        if (!cache.TryGetValue<TrackDecision>(TrackDecision.CacheKey(userId, item.Id, config.PlaybackLanguageScope), out var decision) || decision == null)
         {
             // The client skipped PlaybackInfo negotiation; decide from the item's stored tracks like Language Failover did.
             var preference = TrackLanguageSelector.Resolve(config, userId, item, useGlobalFallback: false);
@@ -73,12 +97,13 @@ public sealed class LanguagePlaybackStartConsumer(
                 streams = mediaSourceManager.GetMediaStreams(item.Id);
             }
 
-            var selection = TrackLanguageSelector.Select(streams, preference, item.GetInheritedOriginalLanguage());
+            var selection = TrackLanguageSelector.Select(streams, preference, item.GetInheritedOriginalLanguage(),
+                defaultAudioIndex: eventArgs.Session.PlayState?.AudioStreamIndex);
             decision = new TrackDecision(selection.AudioStreamIndex, selection.SubtitleStreamIndex, false, false);
         }
 
         await Task.Delay(PlayerInitDelay).ConfigureAwait(false);
-        var session = eventArgs.Session;
+        var session = GetLiveSession(eventArgs.Session);
         if (session.NowPlayingItem?.Id != item.Id)
         {
             return;
@@ -88,12 +113,38 @@ public sealed class LanguagePlaybackStartConsumer(
             await SendAsync(session, GeneralCommandType.SetAudioStreamIndex, audio).ConfigureAwait(false))
         {
             await Task.Delay(BetweenCommandsDelay).ConfigureAwait(false);
+            session = GetLiveSession(session);
+            if (session.NowPlayingItem?.Id != item.Id)
+            {
+                return;
+            }
         }
 
         if (!decision.SubtitleManual && decision.SubtitleStreamIndex is { } subtitle &&
             (session.PlayState?.SubtitleStreamIndex ?? TrackLanguageSelector.SubtitlesOff) != subtitle)
         {
             await SendAsync(session, GeneralCommandType.SetSubtitleStreamIndex, subtitle).ConfigureAwait(false);
+        }
+    }
+
+    internal static string FormatPlayMode(PlayMethod? method) => method switch
+    {
+        PlayMethod.DirectPlay => "DirectPlay",
+        PlayMethod.DirectStream => "Remux",
+        PlayMethod.Transcode => "Transcode",
+        _ => "Unknown"
+    };
+
+    private SessionInfo GetLiveSession(SessionInfo fallback)
+    {
+        try
+        {
+            return sessionManager.Sessions?.FirstOrDefault(s => string.Equals(s.Id, fallback.Id, StringComparison.Ordinal))
+                ?? fallback;
+        }
+        catch
+        {
+            return fallback;
         }
     }
 

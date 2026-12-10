@@ -3,21 +3,28 @@ namespace Jellyfin.Plugin.Mediarow.Configuration;
 // Per-user audio/subtitle preferences, adapted from the MIT-licensed Language Failover plugin by Hightmar.
 
 /// <summary>
-/// Audio and subtitle language preferences for one Jellyfin user.
+/// Selects which playback language preferences Mediarow applies.
 /// </summary>
-public class UserLanguagePreference
+public enum PlaybackLanguageScope
 {
-    /// <summary>Gets or sets the Jellyfin user ID (N format).</summary>
-    public string UserId { get; set; } = string.Empty;
+    /// <summary>Use the same language preferences for everyone.</summary>
+    Everyone,
 
-    /// <summary>Gets or sets a value indicating whether these preferences are applied.</summary>
-    public bool Enabled { get; set; } = true;
+    /// <summary>Use each account's own language preferences.</summary>
+    PerUser,
+}
 
+/// <summary>Audio and subtitle language preferences used during playback.</summary>
+public class PlaybackLanguagePreference
+{
     /// <summary>Gets or sets a value indicating whether the title's original-language audio wins over the priority list.</summary>
     public bool PreferOriginalAudio { get; set; } = true;
 
     /// <summary>Gets or sets audio languages in priority order (ISO 639 codes).</summary>
     public List<string> AudioLanguages { get; set; } = new();
+
+    /// <summary>Gets or sets languages the user understands without full subtitles. An empty list keeps the subtitle-priority rule.</summary>
+    public List<string> UnderstoodAudioLanguages { get; set; } = new();
 
     /// <summary>Gets or sets subtitle languages in priority order.</summary>
     public List<string> SubtitleLanguages { get; set; } = new();
@@ -28,8 +35,18 @@ public class UserLanguagePreference
     /// <summary>Gets or sets a value indicating whether full subtitles are preferred over forced ones.</summary>
     public bool PreferNonForcedSubtitles { get; set; } = true;
 
-    /// <summary>Gets or sets a value indicating whether forced subtitles are shown when the audio is already in a subtitle language.</summary>
+    /// <summary>Gets or sets a value indicating whether forced subtitles are shown when the user understands the audio.</summary>
     public bool PreferForcedWhenAudioMatches { get; set; } = true;
+}
+
+/// <summary>Audio and subtitle language preferences for one Jellyfin user.</summary>
+public class UserLanguagePreference : PlaybackLanguagePreference
+{
+    /// <summary>Gets or sets the Jellyfin user ID (N format).</summary>
+    public string UserId { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets a value indicating whether these preferences are applied.</summary>
+    public bool Enabled { get; set; } = true;
 
     /// <summary>Gets or sets per-series language overrides.</summary>
     public List<SeriesLanguageOverride> SeriesOverrides { get; set; } = new();
@@ -46,7 +63,7 @@ public enum SubtitleMode
     /// <summary>Leave subtitles to Jellyfin's own user setting.</summary>
     Default,
 
-    /// <summary>Full subtitles when the audio is not in a subtitle language; otherwise forced subtitles or none.</summary>
+    /// <summary>Full subtitles when the user does not understand the audio; otherwise forced subtitles or none.</summary>
     WhenNeeded,
 
     /// <summary>Full subtitles in the first available subtitle language, whatever the audio.</summary>

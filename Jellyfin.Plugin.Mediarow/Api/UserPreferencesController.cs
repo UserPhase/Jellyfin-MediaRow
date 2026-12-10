@@ -94,8 +94,10 @@ public sealed class UserPreferencesController : ControllerBase
             return Deny(access.Failure);
         }
 
-        // Provider ids are captured so the title stays hidden when another catalog serves it under a different id.
-        NotInterestedEntry entry = UserPreferenceFilter.CreateEntry(itemId, _itemCache.GetItem(itemId) ?? FromLibrary(itemId));
+        // Only capture item metadata if the resolved user is actually allowed to view the item;
+        // restricted or non-existent items both produce a metadata-free entry (no probing oracle).
+        BaseItemDto? visibleItem = GetVisibleItem(access.Context!, itemId);
+        NotInterestedEntry entry = UserPreferenceFilter.CreateEntry(itemId, visibleItem);
         UserHomePreferences saved = _store.AddNotInterested(access.Context!.UserId, entry);
         return saved.NotInterested.First(existing => existing.ItemId == itemId);
     }
@@ -145,20 +147,33 @@ public sealed class UserPreferencesController : ControllerBase
         _ => "Genre"
     };
 
-    private BaseItemDto? FromLibrary(Guid itemId)
+    private BaseItemDto? GetVisibleItem(UserSessionContext session, Guid itemId)
     {
-        BaseItem? item = _libraryManager.GetItemById(itemId);
-        return item == null
-            ? null
-            : new BaseItemDto
-            {
-                Id = item.Id,
-                Name = item.Name,
-                Type = item.GetBaseItemKind(),
-                ProductionYear = item.ProductionYear,
-                ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase)
-            };
+        BaseItem? native = _libraryManager.GetItemById(itemId);
+        if (native != null)
+        {
+            return _guard.CanView(session, new BaseItemDto { Id = native.Id, Type = native.GetBaseItemKind() })
+                ? FromLibrary(native)
+                : null;
+        }
+
+        BaseItemDto? cached = _itemCache.GetItem(itemId);
+        if (cached != null)
+        {
+            return _guard.CanView(session, cached) ? cached : null;
+        }
+
+        return null;
     }
+
+    private static BaseItemDto FromLibrary(BaseItem item) => new()
+    {
+        Id = item.Id,
+        Name = item.Name,
+        Type = item.GetBaseItemKind(),
+        ProductionYear = item.ProductionYear,
+        ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase)
+    };
 
     private ActionResult Deny(UserAccessFailure failure) => failure switch
     {

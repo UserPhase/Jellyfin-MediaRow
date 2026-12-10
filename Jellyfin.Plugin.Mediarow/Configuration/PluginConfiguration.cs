@@ -181,14 +181,26 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>
     /// Gets or sets the AIOStreams addon URL.
     /// This is the full addon URL including the encrypted configuration.
-    /// Example: https://aiostreams.elfhosted.com/E2_xxxxx
+    /// Example: https://your-aiostreams-instance.example/E2_xxxxx
     /// </summary>
     public string AIOStreamsUrl { get; set; } = string.Empty;
 
+    /// <summary>Gets or sets the total AIOStreams addon lookup budget in milliseconds, including the response body and any retry.</summary>
+    public int AioStreamsLookupTimeoutMs { get; set; } = 8000;
+
+    /// <summary>Gets or sets the selected file's probe timeout in milliseconds.</summary>
+    public int AioStreamsProbeTimeoutMs { get; set; } = 10000;
+
     /// <summary>
-    /// Gets or sets whether every AIOStreams stream is relayed through this server so expired debrid links are
+    /// Explicit opt-in allowing outbound relay/image/probe requests to loopback addresses (for local test fixtures).
+    /// Must remain false in production to prevent loopback SSRF.
+    /// </summary>
+    public bool AllowLoopbackOutboundForTesting { get; set; } = false;
+
+    /// <summary>
+    /// Gets or sets whether every AIOStreams stream is relayed through this server so expired signed links are
     /// re-resolved mid-playback (401/403/404) and transient upstream errors are retried. Costs direct play: clients
-    /// stream through Jellyfin instead of straight from the debrid host.
+    /// stream through Jellyfin instead of straight from the upstream host.
     /// </summary>
     public bool EnableStreamRecovery { get; set; } = true;
     /// <summary>
@@ -201,10 +213,15 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool EnableHlsProbing { get; set; } = false;
 
     /// <summary>
-    /// Gets or sets whether AIOStreams results in the title's original language are moved to the top
-    /// and the original-language audio track is selected by default.
+    /// Gets or sets the original-language fallback for legacy configurations without a playback language scope.
     /// </summary>
     public bool PreferOriginalLanguageStreams { get; set; } = true;
+
+    /// <summary>Gets or sets the active scope. An absent value preserves the previous AIOStreams fallback.</summary>
+    public PlaybackLanguageScope? PlaybackLanguageScope { get; set; }
+
+    /// <summary>Gets or sets the audio and subtitle preferences used for all accounts in Everyone mode.</summary>
+    public PlaybackLanguagePreference? SharedPlaybackLanguagePreference { get; set; }
 
     /// <summary>
     /// Gets or sets per-user audio/subtitle language preferences, applied to every video the user plays.
@@ -218,10 +235,10 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool CorrectTracksAfterPlaybackStart { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets whether episodes without intro/credits markers get them from AniSkip, TheIntroDB and IntroDB,
-    /// so clients show "Skip Intro" and the next-episode prompt when the credits start.
+    /// Gets or sets whether episodes without intro/credits markers look them up online via AniSkip, TheIntroDB,
+    /// IntroDB, and AniList. Opt-in only (disabled by default) because lookups send episode provider IDs to third-party services.
     /// </summary>
-    public bool EnableOnlineSkipSegments { get; set; } = true;
+    public bool EnableOnlineSkipSegments { get; set; } = false;
 
     /// <summary>
     /// Gets or sets whether Jellyfin Web shows the skip and next-episode buttons in a Netflix-like style.
@@ -398,14 +415,26 @@ public class PluginConfiguration : BasePluginConfiguration
     public int MaxSubtitlesPerLanguage { get; set; } = 1;
 
     /// <summary>
-    /// Gets or sets whether to use credentials from Jellyfin's OpenSubtitles plugin.
+    /// Gets or sets Mediarow's own optional OpenSubtitles username for authenticated downloads.
     /// </summary>
-    public bool UseJellyfinOpenSubtitlesCredentials { get; set; } = true;
+    public string OpenSubtitlesUsername { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets Mediarow's own optional OpenSubtitles password for authenticated downloads.
+    /// </summary>
+    public string OpenSubtitlesPassword { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets whether to fall back to reading credentials from Jellyfin's OpenSubtitles plugin XML on disk.
+    /// Opt-in only (disabled by default) to preserve plugin isolation.
+    /// </summary>
+    public bool UseJellyfinOpenSubtitlesCredentials { get; set; } = false;
 
     /// <summary>
     /// Gets or sets the path for caching downloaded subtitle files.
+    /// Empty uses Jellyfin's private cache directory.
     /// </summary>
-    public string SubtitleCachePath { get; set; } = "/tmp/jellyfin-mediarow-subtitles";
+    public string SubtitleCachePath { get; set; } = string.Empty;
 
     // ==================== Persistence Settings ====================
 
@@ -417,10 +446,10 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool EnablePersistence { get; set; } = false;
 
     /// <summary>
-    /// Gets or sets the root folder path for persistent library items.
-    /// This folder should be added as a Jellyfin library.
+    /// Gets or sets the legacy root folder path for persistent library items.
+    /// Empty by default so platforms require explicit absolute Movies/Series/Anime paths when persistence is enabled.
     /// </summary>
-    public string PersistentLibraryPath { get; set; } = "/mediarow";
+    public string PersistentLibraryPath { get; set; } = string.Empty;
 
     public string MoviesLibraryPath { get; set; } = string.Empty;
 
@@ -437,9 +466,14 @@ public class PluginConfiguration : BasePluginConfiguration
             "anime" => AnimeLibraryPath,
             _ => throw new ArgumentOutOfRangeException(nameof(category))
         };
-        return string.IsNullOrWhiteSpace(configured)
-            ? Path.Combine(PersistentLibraryPath, category)
-            : configured.Trim();
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured.Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(PersistentLibraryPath)
+            ? string.Empty
+            : Path.Combine(PersistentLibraryPath.Trim(), category);
     }
 
     /// <summary>

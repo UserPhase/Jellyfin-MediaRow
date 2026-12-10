@@ -14,7 +14,7 @@ Most Jellyfin streaming plugins either import an entire catalog into your librar
 - **Netflix-style Home rows out of the box.** Popular Movies, Popular Series, Continue Watching and up to six genre rows on the Jellyfin home page. Rows are draggable, loop, and support filter tabs for Movies, Series and Anime. No Home Screen Sections or File Transformation plugin is needed.
 - **No bulk import.** Rows are virtual. A title is only saved as a small `.strm`/`.nfo` item when you open it.
 - **Native Jellyfin playback.** AIOStreams sources show up as normal Jellyfin versions with full labels (quality, size, source), with direct play, remux or transcode, and resume and watched status.
-- **Fast.** Rows are warmed at startup and posters are cached. Movies are pre-probed so Play starts quickly. A whole series opens in about a second with every season and episode browsable, and Next Up is correct.
+- **Fast.** Rows are warmed at startup and posters are cached. Detail pages reuse cached stream choices and can render while the addon looks up a cold title. Playback probes the selected file and reuses its track information on later plays.
 - **Stremio catalog support.** Use Cinemeta, AIOMetadata or any Stremio catalog addon, or TMDB/TVDB directly.
 
 | | Mediarow | Original Dynamic Library | Gelato |
@@ -169,11 +169,11 @@ TMDB metadata is fetched in a single API call using `append_to_response` (credit
 - Display metadata in your preferred language
 - Supports 20+ languages via ISO 639-2/3 codes
 
-### Audio & Subtitle Languages per User
-- **Prefer original language** (on by default): AIOStreams results in the title's original language move to the top, so Smallville plays an English release instead of a Russian dub, and the original audio track is selected in multi-audio releases
-- Every user gets their own settings, set by an admin under **Audio & Subtitle Languages**, for library videos and Mediarow streams alike. One user can watch everything in the original language with English subtitles, while another always gets German audio and no subtitles
-- Audio: *the original language*, *specific languages* (in priority order), or *Jellyfin default*
-- Subtitles: *when I don't understand the audio*, *always*, *forced only* (signs/songs), *off*, or *Jellyfin default*
+### Playback languages
+- Under **Language & subtitles → Playback language settings**, an admin can choose **Same settings for everyone** or **Set preferences per user**. Both modes apply to library videos and Mediarow streams. Switching modes keeps both sets of preferences, including saved series choices.
+- In per-user mode, accounts with preferences turned off use their Jellyfin playback settings. Series overrides and remembered track changes are available in per-user mode.
+- Under **Audio**, choose *the original language*, *a specific language* with a priority list, or *Jellyfin default*. Audio preferences also rank AIOStreams results. For example, preferring the original language moves English releases of Smallville to the top.
+- Subtitles: *when I don't understand the audio*, *always*, *forced only* (signs/songs), *off*, or *Jellyfin default*. Use **Languages I understand** to set which languages you can follow and **Subtitle languages, in order** to choose what you want to read.
 - Per-series overrides (for example Japanese audio with English subtitles for one anime). **Series choices are remembered:** when a user changes the audio or subtitles during an episode, the next episodes of that series use the same tracks for that user (can be turned off per user). Remembered series are marked on the configuration page and can be edited or removed
 - Tracks are chosen before playback starts, so the stream does not restart, and a track picked by hand always wins. For apps that ignore the server's choice, Mediarow switches tracks about 1.5 seconds after playback starts (can be turned off)
 - Adapted from [Language Failover](https://github.com/Hightmar/jellyfin-langage-failover) by Hightmar (MIT). It replaces that plugin, so don't run both: each would switch tracks
@@ -298,8 +298,9 @@ https://your-aiometadata-instance.com/xxxxx
 
 | Setting | Description |
 |---------|-------------|
-| `AIOStreamsUrl` | Full AIOStreams addon URL including encrypted config (e.g., `https://aiostreams.elfhosted.com/E2_xxxxx`) |
-| `PreferOriginalLanguageStreams` | Default `true`. Sorts results in the title's original language first and selects the original audio track. Users with their own language preferences use their lists instead |
+| `AIOStreamsUrl` | Full AIOStreams addon URL including encrypted config (e.g., `https://your-aiostreams-instance.example/E2_xxxxx`) |
+| `AioStreamsLookupTimeoutMs` | Total stream-list lookup deadline (8,000 ms by default, range 100–30,000 ms). It covers waiting for a request slot, response headers and body, and one eligible retry. |
+| `AioStreamsProbeTimeoutMs` | Deadline for probing one selected file (10,000 ms by default, range 1,000–30,000 ms). |
 
 AIOStreams playback uses Jellyfin's native media-source and player pipeline, not a raw browser redirect. Enable persistence and automatic scans, set the **Movies path**, **Series path** and **Anime path**, then add those exact folders as Movies/Shows libraries. Mediarow does not append category subfolders to these settings.
 
@@ -311,7 +312,20 @@ Opening a virtual title enriches its metadata, saves small `.strm` and `.nfo` fi
 
 Stream choices retain the addon's order, except that language preferences move matching releases up: unlabeled and multi-language releases keep their place, and releases tagged only with other languages move to the bottom. Only HTTP(S) media URLs are supported; torrent/info-hash-only and external-player entries are skipped. `notWebReady` is not treated as a reason to discard a stream: Jellyfin probes the selected file and can remux/transcode it. Streams requiring `behaviorHints.proxyHeaders.request` use a private, loopback-only relay because Jellyfin 12's probe does not forward all HTTP headers. The relay supports byte ranges and rewrites HLS playlist/segment/key URLs. Response headers intended for an addon proxy are not applied as request headers.
 
-Streams cache for five minutes (empty results for 30 seconds), with isolation by addon configuration. The selected source is probed on opening; real audio/video/subtitle indexes, codecs, duration, and bitrate drive playback decisions. Initial probing uses a three-second media-analysis window and a 30-second request timeout so large remote files do not inherit excessively long server analysis defaults. The three-second window also applies when Jellyfin transcodes that opened source, preventing delayed HLS segments. Global settings and unrelated library sources are unchanged. Probe results cache for six hours, and opening a persisted title's details page warms the probe in the background so Play starts quickly. Changing addon configuration or stream URL does not reuse unrelated media information.
+Parsed stream lists cache for five minutes (30 seconds for an empty result) and concurrent lookups share one fetch. Each list keeps one ranked projection for the most recently used item and language order. The selected source is probed on playback using a three-second media-analysis window and a configurable wall-clock timeout. Probe results cache for six hours per stable file ID, including across renewals of the same signed link. Detail pages can start a stream-list lookup in the background. They show version choices when the cache is warm, and Jellyfin's playback-info request can load choices for a cold title.
+
+#### Verify playback performance
+
+1. On a test server, set the `Jellyfin.Plugin.Mediarow` Serilog namespace override to `Debug` in Jellyfin's logging configuration. Confirm the logs contain `Catalog … returned`, `Play <id>: AIOStreams details`, `Resolved streams`, `Play <id>: AIOStreams GetPostedPlaybackInfo`, `Play <id>: opened AIOStreams source`, `Play <id>: relay <ticket>`, and `Play <id>: playback started … mode=DirectPlay|Remux|Transcode` entries with elapsed milliseconds. First-time virtual opens log `lookup`, `metadata`, `write+import`, `lock wait`, and `Indexed … outcome=found|timeout` (with `Warning` on timeout).
+2. Compare baseline and rebuilt DLLs on the same server and client. For each build, time at least 30 distinct cold opens and 30 warm repeats for movies and series. Set `localStorage.setItem('mediarowPerf', '1')` in the browser console to emit `mr:click`, `mr:resolved`, and `mr:firstframe` `performance.mark`/measure timings and propagate `X-Mediarow-Play-Id` into server logs and `Server-Timing` response headers (`mr-resolve`, `mr-playbackinfo`). Compare p50 and p95 for each stage, segmented by `mode=DirectPlay|Remux|Transcode`, keeping first-time imports separate from opens of existing library items.
+3. Run the repeatable warm-resolution and timeout tests in Release mode from the repository root.
+
+   ```powershell
+   dotnet test tests/Jellyfin.Plugin.Mediarow.Tests/Jellyfin.Plugin.Mediarow.Tests.csproj -c Release --filter 'FullyQualifiedName~ProfileWarmStreamResolution|FullyQualifiedName~LookupSharesDeadlineAcrossHeadersRetryAndBody' --logger 'console;verbosity=detailed'
+   ```
+
+   The warm test reports p50, p95, p99 and allocated bytes across 1,000 requests over 64 cached candidates. It verifies that those requests use one upstream fetch in total. On the test server, repeat playback within five minutes and check that `Resolved streams … (cache hit)` stays below 10 ms at p95. That target applies to the resolver, before probing or client buffering.
+4. The timeout test sends a retryable 503 followed by HTTP 200 whose response body stalls. It verifies body cancellation and the timeout status. To check real network impairment, apply latency or loss between a staging server and its addon, use a fresh title or **Refresh Sources**, and check the logged lookup deadline and HTTP 504. Repeat on a warm title within its cache lifetime to verify that cached choices still load. Each lookup has its own deadline, and playback probing and recovery are timed separately.
 
 If a stream expires, reload the title after the cache expires. Missing configuration, unavailable streams, scan delays, and probe failures produce explicit errors rather than navigating to a success-looking but unplayable item. Addon URLs can contain secrets: do not paste them into public logs or issues.
 `EnableHlsProbing` is retained for configuration compatibility; it does not disable native AIOStreams probing. Selected sources, including HLS, must be probed before playback can be negotiated safely.
@@ -321,8 +335,15 @@ If a stream expires, reload the title after the cache expires. Missing configura
 The local-only addon fixture in `tests/fixtures/aiostreams-addon.cjs` accepts a folder containing original generated test media: `compatible.mp4` (H264/AAC), `surround.mkv` (H264/AC3 5.1), and optionally `playlist.m3u8` plus its segments. It does not download media or require provider credentials.
 
 ```powershell
+# Optional: generate synthetic test media once
+ffmpeg -f lavfi -i testsrc=duration=10:size=640x360:rate=24 -f lavfi -i sine=frequency=440:duration=10 -c:v libx264 -c:a aac 'C:\path\to\generated-media\compatible.mp4'
+ffmpeg -f lavfi -i testsrc=duration=10:size=640x360:rate=24 -f lavfi -i sine=frequency=440:duration=10 -c:v libx264 -c:a ac3 -ac 6 'C:\path\to\generated-media\surround.mkv'
+ffmpeg -i 'C:\path\to\generated-media\compatible.mp4' -c copy -hls_time 2 -hls_playlist_type vod -hls_segment_filename 'C:\path\to\generated-media\seg%02d.ts' 'C:\path\to\generated-media\playlist.m3u8'
+
 node .\tests\fixtures\aiostreams-addon.cjs 'C:\path\to\generated-media'
 ```
+
+The fixture logs every `/stream/` and `/media/` request (including byte `Range` and status) and supports optional fault injection via environment variables or query parameters for Stage 2 and Stage 4 testing: `DELAY_MS` / `?delay=<ms>`, `FAIL=429:RetryAfter=5` (with optional `FAIL_COUNT=1`), `EXPIRE_AFTER_S=<sec>` (rotating media tokens that return `403` after expiry), `STALL_AFTER_BYTES=<n>`, and an extensionless `/media/hls` manifest route that honors `Range`.
 
 Use `http://127.0.0.1:18766/manifest.json` as the temporary AIOStreams URL and `http://127.0.0.1:18766` as the temporary catalog URL. Add separate temporary Movies and Shows libraries for the persistent `movies` and `tv` folders. The fixture exposes movies and two episodes, ordered MP4/MKV/HLS choices, byte ranges, and Referer-protected MKV/HLS media.
 
@@ -400,16 +421,20 @@ Control which ID is used for stream lookups:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `UserLanguagePreferences` | empty | Per user: `AudioLanguages` and `SubtitleLanguages` (ISO 639-2 codes in priority order), `PreferOriginalAudio`, `SubtitleMode` (`Default`, `WhenNeeded`, `Always`, `ForcedOnly`, `Off`), `PreferNonForcedSubtitles`, `PreferForcedWhenAudioMatches`, `RememberSeriesChoices`, and `SeriesOverrides` (each with optional `SubtitleMode`/`PreferOriginalAudio` and a `Learned` flag for remembered choices). Edit them on the configuration page |
+| `PlaybackLanguageScope` | Chosen on first save | `Everyone` uses the shared profile. `PerUser` uses the current account's enabled profile. |
+| `SharedPlaybackLanguagePreference` | Original audio and Jellyfin subtitles | Shared audio and subtitle priorities, understood languages, subtitle mode, and forced subtitle preferences. |
+| `UserLanguagePreferences` | empty | Audio and subtitle preferences for each account, plus an option to remember series choices and edit individual series overrides. |
 | `CorrectTracksAfterPlaybackStart` | true | Sends a track switch after playback starts when an app ignored the server's choice |
 
-With `WhenNeeded`: when the audio is in a subtitle language that ranks at least as high as any subtitle on offer, subtitles are turned off, or forced subtitles in that language are shown when `PreferForcedWhenAudioMatches` is on. Otherwise the highest-ranked subtitle language is used, preferring full over forced subtitles. Empty lists leave that track type to Jellyfin.
+Older configurations keep their previous behavior until the settings page is saved. The dashboard starts in per-user mode when it finds saved personal preferences. It uses the old original-language option to initialize the shared audio preference.
+
+With `WhenNeeded`, audio in an understood language turns full subtitles off. When `PreferForcedWhenAudioMatches` is on, a matching forced track can still show signs and foreign dialogue. For other audio, Mediarow tries the preferred subtitle languages in order. If **Languages I understand** is empty, Mediarow keeps the existing rule and treats audio as understood when it ranks at least as high as any available subtitle in the subtitle language list.
 
 ### Skip Intro & Next Episode
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `EnableOnlineSkipSegments` | true | Adds intro, recap and credits markers from AniSkip, TheIntroDB and IntroDB to episodes without markers of their own |
+| `EnableOnlineSkipSegments` | false | Opt-in: sends episode provider IDs and season/episode numbers to AniSkip, AniList, TheIntroDB, and IntroDB for episodes without local markers |
 | `NetflixStylePlayerButtons` | true | Netflix-style skip button and next-episode card in Jellyfin Web; the next episode starts 10 seconds after the credits begin (reload the page after changing) |
 
 ### Subtitle Settings
@@ -420,8 +445,8 @@ With `WhenNeeded`: when the audio is in a subtitle language that ranks at least 
 | `OpenSubtitlesApiKey` | - | API key from [OpenSubtitles](https://www.opensubtitles.com/consumers) |
 | `SubtitleLanguages` | "en" | Comma-separated ISO 639-1 codes (e.g., "en,es,fr") |
 | `MaxSubtitlesPerLanguage` | 1 | Maximum subtitles to download per language |
-| `UseJellyfinOpenSubtitlesCredentials` | true | Use credentials from Jellyfin's OpenSubtitles plugin |
-| `SubtitleCachePath` | /tmp/jellyfin-mediarow-subtitles | Local path for cached subtitle files |
+| `UseJellyfinOpenSubtitlesCredentials` | false | Opt-in fallback to read credentials from Jellyfin's OpenSubtitles plugin XML when Mediarow's own credentials are blank |
+| `SubtitleCachePath` | "" (empty) | Optional local path for cached subtitle files; empty uses Jellyfin's `CachePath/mediarow-subtitles` |
 
 ### Persistence Settings
 
@@ -433,7 +458,7 @@ Enable persistence to save virtual items as real Jellyfin library items with ful
 | `MoviesLibraryPath` | Legacy root + movies | Exact destination for generated movies; add as a Movies library |
 | `SeriesLibraryPath` | Legacy root + tv | Exact destination for generated series; add as a Shows library |
 | `AnimeLibraryPath` | Legacy root + anime | Exact destination for generated anime series; add as a Shows library if enabled |
-| `PersistentLibraryPath` | /mediarow | Legacy fallback retained for older configurations; no longer edited in the UI |
+| `PersistentLibraryPath` | "" (empty) | Legacy fallback retained for older configurations; configure explicit absolute Movies/Series/Anime paths |
 | `TriggerLibraryScan` | true | Automatically scan library after creating new items |
 | `CreateUnreleasedMedia` | false | Create media for unreleased content |
 | `CheckForUpdatesOnView` | true | Check for new episodes when viewing persisted series |

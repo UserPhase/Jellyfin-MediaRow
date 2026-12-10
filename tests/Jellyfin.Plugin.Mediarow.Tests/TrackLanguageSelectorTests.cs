@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Xml.Serialization;
 using Jellyfin.Data;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Database.Implementations.Entities;
@@ -125,6 +126,100 @@ public class TrackLanguageSelectorTests
     }
 
     [Fact]
+    public void LanguageScopeAppliesOnlyTheSelectedProfile()
+    {
+        var userId = Guid.NewGuid();
+        var otherId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var episode = new Episode { SeriesId = seriesId };
+        MediaStream[] streams = [Audio(1, "eng"), Audio(2, "jpn"), Audio(3, "ger"), Subtitle(4, "dut")];
+        var config = new PluginConfiguration
+        {
+            PlaybackLanguageScope = PlaybackLanguageScope.Everyone,
+            SharedPlaybackLanguagePreference = new PlaybackLanguagePreference
+            {
+                PreferOriginalAudio = false,
+                AudioLanguages = ["en"],
+                SubtitleLanguages = ["nl"],
+                SubtitleMode = SubtitleMode.Always,
+            },
+            UserLanguagePreferences =
+            [
+                new UserLanguagePreference
+                {
+                    UserId = userId.ToString("N"),
+                    AudioLanguages = ["ja"],
+                    SubtitleMode = SubtitleMode.Off,
+                    SeriesOverrides = [new SeriesLanguageOverride
+                    {
+                        SeriesId = seriesId.ToString("N"),
+                        AudioLanguages = ["de"],
+                        PreferOriginalAudio = false,
+                    }],
+                },
+            ],
+        };
+
+        var shared = TrackLanguageSelector.Resolve(config, userId, episode, useGlobalFallback: false)!;
+        Assert.Equal(["en"], shared.SourceLanguages("ja"));
+        Assert.Equal(new TrackSelection(1, 4), TrackLanguageSelector.Select(streams, shared, "ja"));
+        Assert.Equal(new TrackSelection(1, 4), TrackLanguageSelector.Select(streams,
+            TrackLanguageSelector.Resolve(config, otherId, episode, useGlobalFallback: true)!, "ja"));
+        Assert.False(SeriesLanguageMemory.Remember(config, userId, episode, streams, 2, 4, true, true));
+
+        config.PlaybackLanguageScope = PlaybackLanguageScope.PerUser;
+        var personal = TrackLanguageSelector.Resolve(config, userId, episode, useGlobalFallback: true)!;
+        Assert.Equal(["de"], personal.SourceLanguages("ja"));
+        Assert.Equal(new TrackSelection(3, TrackLanguageSelector.SubtitlesOff), TrackLanguageSelector.Select(streams, personal, "ja"));
+        Assert.Null(TrackLanguageSelector.Resolve(config, otherId, episode, useGlobalFallback: true));
+    }
+
+    [Fact]
+    public void LegacyXmlKeepsPersonalPreferencesAndRoundTripsSharedScope()
+    {
+        var userId = Guid.NewGuid().ToString("N");
+        var serializer = new XmlSerializer(typeof(PluginConfiguration));
+        using var legacy = new StringReader($"""
+            <PluginConfiguration>
+              <PreferOriginalLanguageStreams>false</PreferOriginalLanguageStreams>
+              <UserLanguagePreferences>
+                <UserLanguagePreference>
+                  <UserId>{userId}</UserId>
+                  <Enabled>true</Enabled>
+                  <PreferOriginalAudio>false</PreferOriginalAudio>
+                  <AudioLanguages><string>jpn</string></AudioLanguages>
+                  <UnderstoodAudioLanguages><string>eng</string></UnderstoodAudioLanguages>
+                  <SubtitleLanguages><string>dut</string></SubtitleLanguages>
+                  <SubtitleMode>Always</SubtitleMode>
+                  <RememberSeriesChoices>false</RememberSeriesChoices>
+                </UserLanguagePreference>
+              </UserLanguagePreferences>
+            </PluginConfiguration>
+            """);
+        var config = Assert.IsType<PluginConfiguration>(serializer.Deserialize(legacy));
+        Assert.Null(config.PlaybackLanguageScope);
+        Assert.False(config.PreferOriginalLanguageStreams);
+        var user = Assert.Single(config.UserLanguagePreferences);
+        Assert.Equal(userId, user.UserId);
+        Assert.False(user.PreferOriginalAudio);
+        Assert.Equal(["jpn"], user.AudioLanguages);
+        Assert.Equal(["eng"], user.UnderstoodAudioLanguages);
+        Assert.Equal(["dut"], user.SubtitleLanguages);
+        Assert.Equal(SubtitleMode.Always, user.SubtitleMode);
+        Assert.False(user.RememberSeriesChoices);
+
+        config.PlaybackLanguageScope = PlaybackLanguageScope.Everyone;
+        config.SharedPlaybackLanguagePreference = new PlaybackLanguagePreference { AudioLanguages = ["eng"] };
+        using var written = new StringWriter();
+        serializer.Serialize(written, config);
+        using var saved = new StringReader(written.ToString());
+        var reopened = Assert.IsType<PluginConfiguration>(serializer.Deserialize(saved));
+        Assert.Equal(PlaybackLanguageScope.Everyone, reopened.PlaybackLanguageScope);
+        Assert.Equal(["eng"], reopened.SharedPlaybackLanguagePreference!.AudioLanguages);
+        Assert.Equal(["jpn"], Assert.Single(reopened.UserLanguagePreferences).AudioLanguages);
+    }
+
+    [Fact]
     public void RememberedSeriesChoiceAppliesToTheNextEpisodeForThatUserOnly()
     {
         var sam = Guid.NewGuid();
@@ -176,6 +271,35 @@ public class TrackLanguageSelectorTests
         // Dutch speaker who also understands English: English audio + Dutch subtitles.
         MediaStream[] streams = [Audio(1, "eng"), Subtitle(2, "eng"), Subtitle(3, "dut")];
         Assert.Equal(3, TrackLanguageSelector.Select(streams, Preference([], ["nl", "en"]), "en").SubtitleStreamIndex);
+    }
+
+    [Fact]
+    public void UnderstoodAudioIsSeparateFromPlaybackAndSubtitlePriorities()
+    {
+        var userId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var user = new UserLanguagePreference
+        {
+            UserId = userId.ToString("N"),
+            PreferOriginalAudio = false,
+            UnderstoodAudioLanguages = ["eng"],
+            SubtitleLanguages = ["dut"],
+            SeriesOverrides = [new SeriesLanguageOverride { SeriesId = seriesId.ToString("N"), SubtitleLanguages = ["fre"] }]
+        };
+        var config = new PluginConfiguration { UserLanguagePreferences = [user] };
+        var item = new Episode { SeriesId = seriesId };
+        var preference = TrackLanguageSelector.Resolve(config, userId, item, false)!;
+        MediaStream[] streams = [Audio(1, "jpn"), Audio(2, "en"), Subtitle(3, "nl"), Subtitle(4, "fra"), Subtitle(5, "eng", forced: true)];
+
+        Assert.Empty(preference.SourceLanguages("ja"));
+        Assert.Equal(new TrackSelection(null, 5), TrackLanguageSelector.Select(streams, preference, "ja", defaultAudioIndex: 2));
+        Assert.Equal(new TrackSelection(1, 4), TrackLanguageSelector.Select(streams, preference, "ja", manualAudioIndex: 1, defaultAudioIndex: 2));
+        Assert.Equal(TrackLanguageSelector.SubtitlesOff,
+            TrackLanguageSelector.Select(streams, preference with { PreferForcedWhenAudioMatches = false }, "ja", defaultAudioIndex: 2).SubtitleStreamIndex);
+
+        user.SubtitleLanguages = [];
+        preference = TrackLanguageSelector.Resolve(config, userId, new MediaBrowser.Controller.Entities.Movies.Movie(), false)!;
+        Assert.Equal(new TrackSelection(null, 5), TrackLanguageSelector.Select(streams, preference, "ja", defaultAudioIndex: 2));
     }
 
     [Theory]
