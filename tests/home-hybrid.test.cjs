@@ -334,14 +334,30 @@ test('admin catalog rows sit on Home once, unsuffixed, and do not use a genre sl
     assert.equal(seriesView.find(row => row.Id === 'MediarowCatalog_c1').DisplayTitle, 'Top Rated Horror Movies');
 });
 
-test('poster cards attach the Jellyfin access token to authenticated image URLs', () => {
+test('poster cards attach the Jellyfin access token with ApiKey and fall back to Authorization header fetch on error', async () => {
     const created = [];
+    const fetches = [];
+    const revoked = [];
     const cardContext = vm.createContext({
         openResolvedDetails: () => {},
         dismissTitle: () => {},
+        fetch: async (url, options) => {
+            fetches.push({ url, options });
+            return { ok: true, status: 200, blob: async () => ({ size: 4 }) };
+        },
+        URL: {
+            createObjectURL: () => 'blob:poster-1',
+            revokeObjectURL: u => revoked.push(u)
+        },
         document: {
             createElement: tag => {
-                const el = { tag, children: [], attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, addEventListener() {}, appendChild(c) { this.children.push(c); } };
+                const listeners = {};
+                const el = {
+                    tag, children: [], attrs: {}, listeners,
+                    setAttribute(k, v) { this.attrs[k] = v; },
+                    addEventListener(name, fn) { (listeners[name] ||= []).push(fn); },
+                    appendChild(c) { this.children.push(c); }
+                };
                 created.push(el);
                 return el;
             }
@@ -350,7 +366,17 @@ test('poster cards attach the Jellyfin access token to authenticated image URLs'
     vm.runInContext(source.slice(source.indexOf('    function createCard('), source.indexOf('    function preferencesUrl(')), cardContext);
     cardContext.createCard({ getUrl: u => '/jf/' + u, accessToken: () => 'tok-123' }, { Id: 'item-1', Name: 'Movie' }, 0, false);
     const img = created.find(el => el.tag === 'img');
-    assert.equal(img.src, '/jf/Mediarow/Items/item-1/Images/Primary?api_key=tok-123');
+    assert.equal(img.src, '/jf/Mediarow/Items/item-1/Images/Primary?ApiKey=tok-123');
+
+    // Simulate query-param auth rejection (401): error handler retries with Authorization header and revokes blob URL on load.
+    img.listeners.error.forEach(fn => fn());
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(fetches.length, 1);
+    assert.equal(fetches[0].url, '/jf/Mediarow/Items/item-1/Images/Primary');
+    assert.equal(fetches[0].options.headers.Authorization, 'MediaBrowser Token="tok-123"');
+    assert.equal(img.src, 'blob:poster-1');
+    img.listeners.load.forEach(fn => fn());
+    assert.deepEqual(revoked, ['blob:poster-1']);
 });
 
 test('attribute selector escaping handles quotes, brackets, and backslashes safely', () => {

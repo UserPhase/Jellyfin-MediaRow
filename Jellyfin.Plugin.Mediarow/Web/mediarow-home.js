@@ -353,14 +353,47 @@
         image.setAttribute('loading', 'lazy');
         image.alt = item.Name || '';
         image.draggable = false;
-        var imageUrl = 'Mediarow/Items/' + encodeURIComponent(item.Id) + '/Images/Primary';
+        var imagePath = 'Mediarow/Items/' + encodeURIComponent(item.Id) + '/Images/Primary';
         var imageToken = typeof apiClient.accessToken === 'function'
             ? apiClient.accessToken()
-            : apiClient._accessToken || apiClient.accessToken;
-        if (imageToken) {
-            imageUrl += '?api_key=' + encodeURIComponent(imageToken);
-        }
-        image.src = apiClient.getUrl(imageUrl);
+            : (apiClient._accessToken || (apiClient._serverInfo && apiClient._serverInfo.AccessToken) || apiClient.accessToken);
+        var rawImageUrl = apiClient.getUrl(imagePath);
+        var authImageUrl = imageToken
+            ? apiClient.getUrl(imagePath + '?ApiKey=' + encodeURIComponent(imageToken))
+            : rawImageUrl;
+        var retriedWithHeader = false;
+        image.addEventListener('error', function () {
+            if (retriedWithHeader) {
+                return;
+            }
+            retriedWithHeader = true;
+            if (imageToken && typeof fetch === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+                fetch(rawImageUrl, {
+                    credentials: 'same-origin',
+                    headers: { Authorization: 'MediaBrowser Token="' + imageToken + '"' }
+                }).then(function (response) {
+                    if (response.ok) {
+                        return response.blob();
+                    }
+                    if (response.status === 404) {
+                        image.src = apiClient.getUrl('Items/' + encodeURIComponent(item.Id) + '/Images/Primary');
+                    }
+                    return null;
+                }).then(function (blob) {
+                    if (!blob) {
+                        return;
+                    }
+                    var objectUrl = URL.createObjectURL(blob);
+                    image.addEventListener('load', function () {
+                        if (typeof URL.revokeObjectURL === 'function') {
+                            URL.revokeObjectURL(objectUrl);
+                        }
+                    });
+                    image.src = objectUrl;
+                }).catch(function () {});
+            }
+        });
+        image.src = authImageUrl;
         card.appendChild(image);
 
         if (dismissible) {

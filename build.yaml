@@ -1,6 +1,6 @@
 name: "Jellyfin Mediarow"
 guid: "68cff731-4588-4ab3-aa0d-9ca73648679a"
-version: "2.4.0"
+version: "2.5.1"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 owner: "UserPhase"
@@ -14,6 +14,10 @@ category: "Metadata"
 artifacts:
   - "Jellyfin.Plugin.Mediarow.dll"
 changelog: |-
+  ## 2.5.1
+  - Fix Home screen poster loading on Jellyfin 10.11+/12 by using ApiKey with Authorization header fallback
+  - Direct-poster-play, security, persistence, authorization, privacy, and playback latency hardening across Stages 1–6
+
   ## 2.4.0
   - Retain unsaved-title cleanup with a custom grace period and Favorite-based retention
   - Keep watched movie identities after temporary library entries are removed
