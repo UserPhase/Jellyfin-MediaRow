@@ -111,7 +111,7 @@ public class PersistenceService
         ValidateWriteTarget(moviesRoot, folderPath);
         ValidateWriteTarget(moviesRoot, filePath);
         ValidateWriteTarget(moviesRoot, nfoPath);
-        EnsureSafeStrmOverwrite(filePath);
+        EnsureSafeStrmOverwrite(filePath, parentDirectoryValidated: true);
 
         // Create folder
         Directory.CreateDirectory(folderPath);
@@ -121,8 +121,8 @@ public class PersistenceService
         var strmContent = $"{StrmMarker.Scheme}movie/{imdbId ?? tmdbId}";
 
         // Write .strm file
-        await WriteFileAtomicallyAsync(filePath, strmContent, cancellationToken);
-        await WriteMetadataAsync(nfoPath, movie, "movie", cancellationToken);
+        await WriteFileAtomicallyAsync(filePath, strmContent, cancellationToken, parentDirectoryValidated: true);
+        await WriteMetadataAsync(nfoPath, movie, "movie", cancellationToken, parentDirectoryValidated: true);
 
         _logger.LogInformation("[PersistenceService] Created movie: {Path}", filePath);
         return folderPath;
@@ -192,7 +192,7 @@ public class PersistenceService
 
         // Create series folder
         Directory.CreateDirectory(seriesPath);
-        await WriteMetadataAsync(tvshowNfoPath, series, "tvshow", cancellationToken);
+        await WriteMetadataAsync(tvshowNfoPath, series, "tvshow", cancellationToken, parentDirectoryValidated: true);
 
         var seriesIdForUrl = imdbId ?? tvdbId;
 
@@ -668,7 +668,8 @@ public class PersistenceService
                 return;
             }
 
-            await RemoveLockAsync(Path.Combine(seriesPath, "tvshow.nfo")).ConfigureAwait(false);
+            var seriesRoot = TemporaryItemActivity.GetLibraryRoot(Config, seriesPath, series: true) ?? seriesPath;
+            await RemoveLockAsync(Path.Combine(seriesPath, "tvshow.nfo"), seriesRoot).ConfigureAwait(false);
             var seasons = _libraryManager.GetItemsResult(new InternalItemsQuery
             {
                 ParentId = series.Id, IncludeItemTypes = [BaseItemKind.Season]
@@ -680,7 +681,7 @@ public class PersistenceService
                     continue;
                 }
 
-                await RemoveLockAsync(Path.Combine(season.Path, "season.nfo")).ConfigureAwait(false);
+                await RemoveLockAsync(Path.Combine(season.Path, "season.nfo"), seriesRoot).ConfigureAwait(false);
             }
 
             var options = new MetadataRefreshOptions(new DirectoryService(_fileSystem!))
@@ -708,21 +709,21 @@ public class PersistenceService
         }
     }
 
-    public static async Task RemoveLockAsync(string nfoPath)
+    public static async Task RemoveLockAsync(string nfoPath, string? rootPath = null)
     {
         if (string.IsNullOrWhiteSpace(nfoPath) || !Path.IsPathFullyQualified(nfoPath) || !File.Exists(nfoPath))
         {
             return;
         }
 
-        EnsureNoReparsePointOnPath(nfoPath);
+        EnsureNoReparsePointOnPath(nfoPath, rootPath);
 
         var document = XDocument.Load(nfoPath);
         var locks = document.Root?.Elements("lockdata").ToList();
         if (locks is { Count: > 0 })
         {
             locks.ForEach(element => element.Remove());
-            await WriteFileAtomicallyAsync(nfoPath, document.ToString(), CancellationToken.None).ConfigureAwait(false);
+            await WriteFileAtomicallyAsync(nfoPath, document.ToString(), CancellationToken.None, parentDirectoryValidated: true).ConfigureAwait(false);
         }
     }
 
@@ -928,7 +929,7 @@ public class PersistenceService
         }
         else
         {
-            EnsureNoReparsePointOnPath(normalizedTarget);
+            EnsureNoReparsePointOnPath(normalizedTarget, normalizedRoot);
         }
     }
 
@@ -947,7 +948,7 @@ public class PersistenceService
         }
     }
 
-    private static void EnsureNoReparsePointOnPath(string path)
+    private static void EnsureNoReparsePointOnPath(string path, string? stopAtRoot = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -956,6 +957,9 @@ public class PersistenceService
 
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var normalizedStop = string.IsNullOrWhiteSpace(stopAtRoot)
+            ? null
+            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(stopAtRoot));
 
         if ((File.Exists(normalized) || Directory.Exists(normalized)) &&
             (File.GetAttributes(normalized) & FileAttributes.ReparsePoint) != 0)
@@ -967,13 +971,21 @@ public class PersistenceService
              !string.IsNullOrEmpty(current);
              current = Path.GetDirectoryName(current))
         {
-            if (Directory.Exists(current) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            var normalizedCurrent = Path.TrimEndingDirectorySeparator(current);
+            // Stop at the admin-configured library root so symlinked NAS/Docker mounts or Windows junctions
+            // above the root do not break persistence, while symlinks inside the managed root remain blocked.
+            if (normalizedStop != null && string.Equals(normalizedCurrent, normalizedStop, comparison))
+            {
+                break;
+            }
+
+            if (Directory.Exists(normalizedCurrent) && (File.GetAttributes(normalizedCurrent) & FileAttributes.ReparsePoint) != 0)
             {
                 throw new InvalidOperationException("Refusing to write under a symlink or junction ancestor.");
             }
 
-            var parent = Path.GetDirectoryName(current);
-            if (string.Equals(parent, current, comparison))
+            var parent = Path.GetDirectoryName(normalizedCurrent);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, normalizedCurrent, comparison))
             {
                 break;
             }
@@ -1314,8 +1326,8 @@ public class PersistenceService
             return [];
         }
 
-        EnsureNoReparsePointOnPath(seriesPath);
         var writeRoot = TemporaryItemActivity.GetLibraryRoot(Config, seriesPath, series: true) ?? seriesPath;
+        EnsureNoReparsePointOnPath(seriesPath, writeRoot);
         var isAnime = MediarowService.IsAnime(series);
         var written = new List<(int Season, int Episode)>(newEpisodes.Count);
         var validatedSeasons = new HashSet<string>(

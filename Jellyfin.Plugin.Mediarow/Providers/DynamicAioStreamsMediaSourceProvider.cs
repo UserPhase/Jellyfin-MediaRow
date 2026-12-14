@@ -223,7 +223,10 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         public PlaybackProbe? Probe;
     }
 
-    internal sealed record PlaybackProbe(string SourceId, Task<MediaInfo> Result);
+    internal sealed record PlaybackProbe(string SourceId, Task<MediaInfo> Result, string? RelayPath = null);
+
+    /// <summary>Revokes a preflight relay ticket that was never handed off to an opened live stream.</summary>
+    internal void RevokeUnusedRelay(string? url) => _relay.RevokeUrl(url);
 
     public bool IsMediarowItem(BaseItem item) => ReadMarker(item) != null;
 
@@ -480,25 +483,60 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         var preflight = prepared?.ItemId == itemId ? Interlocked.Exchange(ref prepared.Probe, null) : null;
         var preflightReused = false;
         // Probe the selected file; expired links are refreshed and broken ones fall back to the next candidate.
-        var opened = await _resolver.OpenAsync(
-            item.Id,
-            title,
-            PreferredSourceLanguages(item),
-            parts[1],
-            async (candidate, token) =>
-            {
-                var candidateSource = CreateSource(item, title, candidate, registerRelay: true);
-                if (preflight?.SourceId == candidateSource.Id)
+        StreamOpenResult<(MediaSourceInfo Source, MediaInfo Info)> opened;
+        try
+        {
+            opened = await _resolver.OpenAsync(
+                item.Id,
+                title,
+                PreferredSourceLanguages(item),
+                parts[1],
+                async (candidate, token) =>
                 {
-                    var result = preflight.Result;
-                    preflight = null; // Recovery can probe this same file again if the first attempt failed.
-                    preflightReused = true;
-                    return (Source: candidateSource, Info: await result.WaitAsync(token).ConfigureAwait(false));
-                }
+                    if (preflight?.SourceId == candidate.SourceId)
+                    {
+                        var reused = preflight;
+                        preflight = null; // Recovery can probe this same file again if the first attempt failed.
+                        var hasReusableRelay = !string.IsNullOrEmpty(reused.RelayPath) &&
+                            reused.RelayPath.StartsWith(_relay.BaseUrl + "/Mediarow/AIOStreams/Source/", StringComparison.OrdinalIgnoreCase);
+                        var candidateSource = CreateSource(item, title, candidate, registerRelay: !hasReusableRelay);
+                        if (hasReusableRelay)
+                        {
+                            candidateSource.Path = reused.RelayPath!;
+                        }
 
-                return (Source: candidateSource, Info: await ProbeAsync(candidateSource, token).ConfigureAwait(false));
-            },
-            cancellationToken).ConfigureAwait(false);
+                        preflightReused = true;
+                        try
+                        {
+                            return (Source: candidateSource, Info: await reused.Result.WaitAsync(token).ConfigureAwait(false));
+                        }
+                        catch
+                        {
+                            _relay.RevokeUrl(candidateSource.Path);
+                            throw;
+                        }
+                    }
+
+                    var freshSource = CreateSource(item, title, candidate, registerRelay: true);
+                    try
+                    {
+                        return (Source: freshSource, Info: await ProbeAsync(freshSource, token).ConfigureAwait(false));
+                    }
+                    catch
+                    {
+                        _relay.RevokeUrl(freshSource.Path);
+                        throw;
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (preflight?.RelayPath != null)
+            {
+                _relay.RevokeUrl(preflight.RelayPath);
+            }
+        }
         var (source, info) = opened.Value;
         if (opened.UsedFallback(parts[1]))
         {
@@ -589,14 +627,26 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
     /// </summary>
     public async Task<IReadOnlyList<MediaStream>> GetProbedStreamsAsync(MediaSourceInfo source, CancellationToken cancellationToken)
     {
+        EnsureRelayRegistered(source);
+        var relayPath = source.Path.StartsWith(_relay.BaseUrl + "/Mediarow/AIOStreams/Source/", StringComparison.OrdinalIgnoreCase)
+            ? source.Path
+            : null;
         var probe = ProbeAsync(source, cancellationToken);
         var prepared = _httpContextAccessor?.HttpContext?.Features.Get<PlaybackSources>();
         if (prepared?.Sources.Contains(source) == true)
         {
-            Volatile.Write(ref prepared.Probe, new PlaybackProbe(source.Id, probe));
+            Volatile.Write(ref prepared.Probe, new PlaybackProbe(source.Id, probe, relayPath));
+            return (await probe.ConfigureAwait(false)).MediaStreams;
         }
 
-        return (await probe.ConfigureAwait(false)).MediaStreams;
+        try
+        {
+            return (await probe.ConfigureAwait(false)).MediaStreams;
+        }
+        finally
+        {
+            _relay.RevokeUrl(relayPath);
+        }
     }
 
     // The requesting user's language preference; users without one get the global original-language option.
@@ -620,14 +670,31 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
 
         _ = Task.Run(async () =>
         {
+            string? temporaryRelayPath = null;
             try
             {
+                // Register a temporary relay ticket solely for probing and revoke it once cached so detail-page
+                // warm-ups never leak unrevoked tickets (or HLS child tickets) into IMemoryCache.
+                var hadRelay = source.Path.StartsWith(_relay.BaseUrl + "/Mediarow/AIOStreams/Source/", StringComparison.OrdinalIgnoreCase);
+                EnsureRelayRegistered(source);
+                if (!hadRelay && source.Path.StartsWith(_relay.BaseUrl + "/Mediarow/AIOStreams/Source/", StringComparison.OrdinalIgnoreCase))
+                {
+                    temporaryRelayPath = source.Path;
+                }
+
                 await ProbeAsync(source, CancellationToken.None).ConfigureAwait(false);
                 _logger.LogDebug("[Mediarow] Pre-probed AIOStreams source {SourceId}", source.Id);
             }
             catch (Exception ex)
             {
                 _logger.LogDebug("[Mediarow] Background probe skipped for {SourceId} ({ErrorType})", source.Id, ex.GetType().Name);
+            }
+            finally
+            {
+                if (temporaryRelayPath != null)
+                {
+                    _relay.RevokeUrl(temporaryRelayPath);
+                }
             }
         });
     }

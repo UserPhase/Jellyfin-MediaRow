@@ -51,24 +51,128 @@ public static class OutboundHttpSecurity
         MediarowPlugin.Instance?.Configuration.AllowLoopbackOutboundForTesting == true ||
         string.Equals(Environment.GetEnvironmentVariable("MEDIAROW_ALLOW_LOOPBACK_OUTBOUND"), "1", StringComparison.Ordinal);
 
+    public static bool IsTrustedPrivateHost(string? host, int? port = null)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        var normalizedHost = host.Trim().Trim('[', ']');
+        var config = MediarowPlugin.Instance?.Configuration;
+
+        var configuredAllowlist = config?.TrustedStreamProxyHosts;
+        var envAllowlist = Environment.GetEnvironmentVariable("MEDIAROW_TRUSTED_STREAM_PROXY_HOSTS");
+        if (MatchesTrustedList(configuredAllowlist, normalizedHost, port) ||
+            MatchesTrustedList(envAllowlist, normalizedHost, port))
+        {
+            return true;
+        }
+
+        var allowAioOrigin = config?.AllowConfiguredAioStreamsOrigin == true ||
+            string.Equals(Environment.GetEnvironmentVariable("MEDIAROW_ALLOW_AIOSTREAMS_ORIGIN"), "1", StringComparison.Ordinal);
+        if (allowAioOrigin &&
+            !string.IsNullOrWhiteSpace(config?.AIOStreamsUrl) &&
+            Uri.TryCreate(config.AIOStreamsUrl.Trim(), UriKind.Absolute, out var aioUri) &&
+            aioUri.Scheme is "http" or "https" &&
+            string.Equals(aioUri.DnsSafeHost, normalizedHost, StringComparison.OrdinalIgnoreCase) &&
+            (!port.HasValue || port.Value == aioUri.Port))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesTrustedList(string? rawList, string normalizedHost, int? port)
+    {
+        if (string.IsNullOrWhiteSpace(rawList))
+        {
+            return false;
+        }
+
+        foreach (var rawEntry in rawList.Split([',', ';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (TryParseTrustedEntry(rawEntry, out var entryHost, out var entryPort) &&
+                string.Equals(entryHost, normalizedHost, StringComparison.OrdinalIgnoreCase) &&
+                (!entryPort.HasValue || !port.HasValue || entryPort.Value == port.Value))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryParseTrustedEntry(string entry, out string host, out int? port)
+    {
+        host = string.Empty;
+        port = null;
+        if (string.IsNullOrWhiteSpace(entry))
+        {
+            return false;
+        }
+
+        var trimmed = entry.Trim();
+        if (trimmed.Contains("://", StringComparison.Ordinal))
+        {
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+                uri.Scheme is not ("http" or "https") ||
+                string.IsNullOrWhiteSpace(uri.DnsSafeHost))
+            {
+                return false;
+            }
+
+            host = uri.DnsSafeHost;
+            port = uri.Port;
+            return true;
+        }
+
+        // Bare host, IP literal, [ipv6]:port, or host:port
+        if (IPAddress.TryParse(trimmed.Trim('[', ']'), out var bareIp))
+        {
+            host = bareIp.ToString();
+            return true;
+        }
+
+        if (Uri.TryCreate("http://" + trimmed, UriKind.Absolute, out var synthetic) &&
+            !string.IsNullOrWhiteSpace(synthetic.DnsSafeHost))
+        {
+            host = synthetic.DnsSafeHost;
+            if (!synthetic.IsDefaultPort || trimmed.EndsWith(":80", StringComparison.Ordinal))
+            {
+                port = synthetic.Port;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
     public static bool IsAllowedRasterImageContentType(string? mediaType) =>
         !string.IsNullOrWhiteSpace(mediaType) && AllowedImageContentTypes.Contains(mediaType.Trim());
 
-    public static bool IsAllowedProxyRequestHeader(string? name, string? value)
+    public static bool IsHeaderSyntacticallyValid(string? name, string? value)
     {
         if (string.IsNullOrWhiteSpace(name) || value == null)
         {
             return false;
         }
 
-        if (name.Any(character => !char.IsAsciiLetterOrDigit(character) && !"!#$%&'*+-.^_`|~".Contains(character)) ||
-            value.Any(character => character is '\r' or '\n'))
+        return !name.Any(character => !char.IsAsciiLetterOrDigit(character) && !"!#$%&'*+-.^_`|~".Contains(character)) &&
+            !value.Any(character => character is '\r' or '\n');
+    }
+
+    public static bool IsAllowedProxyRequestHeader(string? name, string? value)
+    {
+        if (!IsHeaderSyntacticallyValid(name, value))
         {
             return false;
         }
 
-        if (ForbiddenProxyHeaders.Contains(name) ||
-            name.StartsWith("Proxy-", StringComparison.OrdinalIgnoreCase) ||
+        if (ForbiddenProxyHeaders.Contains(name!) ||
+            name!.StartsWith("Proxy-", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -113,14 +217,16 @@ public static class OutboundHttpSecurity
         }
 
         var allowLoopback = allowLoopbackOverride ?? AllowLoopbackOutbound();
-        if (!allowLoopback &&
+        var trustedPrivate = IsTrustedPrivateHost(host, candidate.Port);
+        if (!allowLoopback && !trustedPrivate &&
             (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
              host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)))
         {
             return false;
         }
 
-        if (IPAddress.TryParse(host, out var ip) && IsBlockedAddress(ip, allowLoopback))
+        if (IPAddress.TryParse(host, out var ip) &&
+            IsBlockedAddress(ip, allowLoopback: allowLoopback || trustedPrivate, allowPrivate: trustedPrivate))
         {
             return false;
         }
@@ -129,7 +235,7 @@ public static class OutboundHttpSecurity
         return true;
     }
 
-    public static bool IsBlockedAddress(IPAddress address, bool allowLoopback = false)
+    public static bool IsBlockedAddress(IPAddress address, bool allowLoopback = false, bool allowPrivate = false)
     {
         if (address.IsIPv4MappedToIPv6)
         {
@@ -152,16 +258,16 @@ public static class OutboundHttpSecurity
             byte a = bytes[0];
             byte b = bytes[1];
             byte c = bytes[2];
-            if (a == 0) return true;                                  // 0.0.0.0/8
-            if (a == 10) return true;                                 // 10.0.0.0/8 (RFC1918)
-            if (a == 100 && b is >= 64 and <= 127) return true;       // 100.64.0.0/10 (CGNAT)
+            if (a == 0) return true;                                  // 0.0.0.0/8 (always blocked)
+            if (a == 169 && b == 254) return true;                    // 169.254.0.0/16 (link-local / cloud metadata — always blocked)
+            if (a == 192 && b == 0 && c == 0) return true;            // 192.0.0.0/24 (always blocked)
+            if (a >= 224) return true;                                // multicast & reserved/broadcast (always blocked)
             if (a == 127) return !allowLoopback;                      // 127.0.0.0/8 (loopback)
-            if (a == 169 && b == 254) return true;                    // 169.254.0.0/16 (link-local / metadata)
-            if (a == 172 && b is >= 16 and <= 31) return true;        // 172.16.0.0/12 (RFC1918)
-            if (a == 192 && b == 0 && c == 0) return true;            // 192.0.0.0/24
-            if (a == 192 && b == 168) return true;                    // 192.168.0.0/16 (RFC1918)
-            if (a == 198 && b is 18 or 19) return true;               // 198.18.0.0/15
-            if (a >= 224) return true;                                // multicast & reserved/broadcast
+            if (a == 10) return !allowPrivate;                        // 10.0.0.0/8 (RFC1918)
+            if (a == 100 && b is >= 64 and <= 127) return !allowPrivate; // 100.64.0.0/10 (CGNAT / Tailscale)
+            if (a == 172 && b is >= 16 and <= 31) return !allowPrivate;  // 172.16.0.0/12 (RFC1918 / Docker)
+            if (a == 192 && b == 168) return !allowPrivate;           // 192.168.0.0/16 (RFC1918)
+            if (a == 198 && b is 18 or 19) return !allowPrivate;      // 198.18.0.0/15
             return false;
         }
 
@@ -178,10 +284,10 @@ public static class OutboundHttpSecurity
                 return true;
             }
 
-            if ((bytes[0] & 0xfe) == 0xfc) return true;                                 // fc00::/7 (ULA)
-            if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return true;             // fe80::/10 (link-local)
-            if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0xc0) return true;             // fec0::/10 (site-local)
-            if (bytes[0] == 0xff) return true;                                          // ff00::/8 (multicast)
+            if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return true; // fe80::/10 (link-local — always blocked)
+            if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0xc0) return true; // fec0::/10 (site-local — always blocked)
+            if (bytes[0] == 0xff) return true;                               // ff00::/8 (multicast — always blocked)
+            if ((bytes[0] & 0xfe) == 0xfc) return !allowPrivate;             // fc00::/7 (ULA)
 
             // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the final 4 bytes.
             if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b &&
@@ -189,7 +295,7 @@ public static class OutboundHttpSecurity
                 bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0)
             {
                 var embedded = new IPAddress(bytes[12..16]);
-                return IsBlockedAddress(embedded, allowLoopback);
+                return IsBlockedAddress(embedded, allowLoopback, allowPrivate);
             }
 
             return false;
@@ -210,19 +316,21 @@ public static class OutboundHttpSecurity
             {
                 var allowLoopback = allowLoopbackProvider?.Invoke() ?? AllowLoopbackOutbound();
                 var host = context.DnsEndPoint.Host;
-                if (!allowLoopback &&
+                var trustedPrivate = IsTrustedPrivateHost(host, context.DnsEndPoint.Port);
+                if (!allowLoopback && !trustedPrivate &&
                     (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
                      host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)))
                 {
-                    throw new HttpRequestException("Outbound connection to localhost is blocked.");
+                    throw PolicyRejected("Outbound connection to localhost is blocked.");
                 }
 
                 IPAddress[] addresses = IPAddress.TryParse(host, out var literal)
                     ? [literal]
                     : await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
-                if (addresses.Length == 0 || addresses.Any(address => IsBlockedAddress(address, allowLoopback)))
+                if (addresses.Length == 0 ||
+                    addresses.Any(address => IsBlockedAddress(address, allowLoopback: allowLoopback || trustedPrivate, allowPrivate: trustedPrivate)))
                 {
-                    throw new HttpRequestException("Outbound connection to a private or blocked address was rejected.");
+                    throw PolicyRejected("Outbound connection to a private or blocked address was rejected.");
                 }
 
                 Exception? lastError = null;

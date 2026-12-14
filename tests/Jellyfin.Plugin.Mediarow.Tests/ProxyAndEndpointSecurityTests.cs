@@ -83,12 +83,38 @@ public sealed class ProxyAndEndpointSecurityTests
     [InlineData("X-Forwarded-Host", "internal.local")]
     [InlineData("Forwarded", "for=127.0.0.1")]
     [InlineData("X-Real-IP", "127.0.0.1")]
-    [InlineData("Referer", "https://good.test\r\nX-Injected: yes")]
-    public void StreamResolver_RejectsForbiddenOrInjectedProxyHeaders(string name, string value)
+    public void StreamResolver_StripsForbiddenHopByHopProxyHeadersWhileKeepingSafeHeaders(string name, string value)
     {
         var stream = new AIOStream
         {
             Name = "Header Test",
+            Url = "https://cdn.example.com/movie.mkv",
+            BehaviorHints = new AIOBehaviorHints
+            {
+                ProxyHeaders = new AIOProxyHeaders
+                {
+                    Request = new Dictionary<string, string>
+                    {
+                        [name] = value,
+                        ["Referer"] = "https://good.example.com/"
+                    }
+                }
+            }
+        };
+        var candidates = StreamResolverService.BuildCandidates(Guid.NewGuid(), [stream], []);
+        var candidate = Assert.Single(candidates);
+        Assert.False(candidate.Headers.ContainsKey(name));
+        Assert.Equal("https://good.example.com/", candidate.Headers["Referer"]);
+    }
+
+    [Theory]
+    [InlineData("Referer", "https://good.test\r\nX-Injected: yes")]
+    [InlineData("Bad Header", "value")]
+    public void StreamResolver_RejectsSyntacticallyInvalidOrCrlfInjectedProxyHeaders(string name, string value)
+    {
+        var stream = new AIOStream
+        {
+            Name = "Injected Header Test",
             Url = "https://cdn.example.com/movie.mkv",
             BehaviorHints = new AIOBehaviorHints
             {

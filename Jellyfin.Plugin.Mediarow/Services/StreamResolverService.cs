@@ -582,12 +582,29 @@ public class StreamResolverService
                 continue;
             }
 
-            IReadOnlyDictionary<string, string> headers = stream.BehaviorHints?.ProxyHeaders?.Request is { Count: > 0 } requestHeaders
-                ? requestHeaders
-                : FrozenDictionary<string, string>.Empty;
-            if (headers.Any(header => !OutboundHttpSecurity.IsAllowedProxyRequestHeader(header.Key, header.Value)))
+            IReadOnlyDictionary<string, string> headers = FrozenDictionary<string, string>.Empty;
+            if (stream.BehaviorHints?.ProxyHeaders?.Request is { Count: > 0 } requestHeaders)
             {
-                continue;
+                // Reject candidates containing syntactically invalid or CRLF-injected headers, but strip
+                // disallowed hop-by-hop/routing headers (e.g. Host, Connection, X-Forwarded-*) so valid streams stay playable.
+                if (requestHeaders.Any(header => !OutboundHttpSecurity.IsHeaderSyntacticallyValid(header.Key, header.Value)))
+                {
+                    continue;
+                }
+
+                var filtered = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var header in requestHeaders)
+                {
+                    if (OutboundHttpSecurity.IsAllowedProxyRequestHeader(header.Key, header.Value))
+                    {
+                        filtered[header.Key] = header.Value;
+                    }
+                }
+
+                if (filtered.Count > 0)
+                {
+                    headers = filtered.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+                }
             }
 
             var stableKey = GetStableKey(stream, headers);
@@ -601,9 +618,7 @@ public class StreamResolverService
                 sourceId,
                 stableKey,
                 stream.Url!,
-                headers.Count == 0
-                    ? FrozenDictionary<string, string>.Empty
-                    : new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase).ToFrozenDictionary(StringComparer.OrdinalIgnoreCase),
+                headers,
                 stream.DisplayName,
                 stream.BehaviorHints?.Filename,
                 stream.BehaviorHints?.VideoSize is > 0 ? stream.BehaviorHints.VideoSize : null,

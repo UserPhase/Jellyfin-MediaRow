@@ -198,6 +198,20 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool AllowLoopbackOutboundForTesting { get; set; } = false;
 
     /// <summary>
+    /// Explicit opt-in allowing outbound stream relay/probe requests to the host and port of the configured
+    /// <see cref="AIOStreamsUrl"/> even when it resolves to a private LAN, Docker, or Tailscale address.
+    /// Cloud metadata / link-local addresses (169.254.0.0/16, fe80::/10) remain blocked.
+    /// </summary>
+    public bool AllowConfiguredAioStreamsOrigin { get; set; } = false;
+
+    /// <summary>
+    /// Optional comma-, semicolon-, or newline-separated list of admin-trusted self-hosted stream proxy hosts
+    /// or origins (e.g., "192.168.1.10, stremthru:8080, https://mediaflow.lan:8888") permitted to resolve to
+    /// private LAN, Docker, Tailscale (CGNAT), or ULA addresses. Link-local/metadata addresses remain blocked.
+    /// </summary>
+    public string TrustedStreamProxyHosts { get; set; } = string.Empty;
+
+    /// <summary>
     /// Gets or sets whether every AIOStreams stream is relayed through this server so expired signed links are
     /// re-resolved mid-playback (401/403/404) and transient upstream errors are retried. Costs direct play: clients
     /// stream through Jellyfin instead of straight from the upstream host.

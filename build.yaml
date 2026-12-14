@@ -1,6 +1,6 @@
 name: "Jellyfin Mediarow"
 guid: "68cff731-4588-4ab3-aa0d-9ca73648679a"
-version: "2.5.1"
+version: "2.5.2"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 owner: "UserPhase"
@@ -14,6 +14,12 @@ category: "Metadata"
 artifacts:
   - "Jellyfin.Plugin.Mediarow.dll"
 changelog: |-
+  ## 2.5.2
+  - Fix stream candidates with hop-by-hop/proxy headers being dropped during AIOStreams playback
+  - Support opt-in allowlisting of trusted self-hosted stream-proxy hosts and configured AIOStreams origin
+  - Stop persistence symlink/reparse-point ancestor checks at the configured library root (fixing Docker/NAS mounted libraries)
+  - Clean up temporary preflight and warm-probe relay tickets and associated HLS child tickets
+
   ## 2.5.1
   - Fix Home screen poster loading on Jellyfin 10.11+/12 by using ApiKey with Authorization header fallback
   - Direct-poster-play, security, persistence, authorization, privacy, and playback latency hardening across Stages 1–6

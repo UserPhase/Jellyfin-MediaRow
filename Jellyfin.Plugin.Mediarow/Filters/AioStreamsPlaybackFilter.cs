@@ -294,6 +294,16 @@ public sealed class AioStreamsPlaybackFilter(
         }
         finally
         {
+            var remaining = context.HttpContext.Features.Get<DynamicAioStreamsMediaSourceProvider.PlaybackSources>();
+            if (remaining != null)
+            {
+                var unconsumed = Interlocked.Exchange(ref remaining.Probe, null);
+                if (unconsumed?.RelayPath != null)
+                {
+                    provider.RevokeUnusedRelay(unconsumed.RelayPath);
+                }
+            }
+
             context.HttpContext.Features.Set<DynamicAioStreamsMediaSourceProvider.PlaybackSources>(null);
             var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             PlaybackTrace.AddServerTiming(context.HttpContext, "mr-playbackinfo", elapsed);
