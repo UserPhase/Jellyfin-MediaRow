@@ -109,3 +109,320 @@ test('createRow uses continueWatching card action only for Mediarow_ContinueWatc
     assert.match(source, /data-mediarow-action', 'remove-continue-watching'/);
     assert.match(source, /Remove from Continue Watching/);
 });
+
+function createFakeDom() {
+    class ClassList {
+        constructor(el) { this.el = el; }
+        _parts() { return String(this.el.className || '').trim().split(/\s+/).filter(Boolean); }
+        contains(name) { return this._parts().includes(name); }
+        add(name) {
+            const parts = this._parts();
+            if (!parts.includes(name)) { parts.push(name); this.el.className = parts.join(' '); }
+        }
+        remove(name) {
+            this.el.className = this._parts().filter(p => p !== name).join(' ');
+        }
+    }
+
+    class FakeElement {
+        constructor(tag, className = '', attrs = {}, text = '') {
+            this.tagName = String(tag || 'DIV').toUpperCase();
+            this.className = className;
+            this.classList = new ClassList(this);
+            this.attrs = { ...attrs };
+            this.textContent = text;
+            this.children = [];
+            this.parentNode = null;
+            this.listeners = {};
+        }
+        get isConnected() {
+            let cur = this;
+            while (cur) {
+                if (cur === doc.body || cur === doc.documentElement) return true;
+                cur = cur.parentNode;
+            }
+            return false;
+        }
+        get nextSibling() {
+            if (!this.parentNode) return null;
+            const idx = this.parentNode.children.indexOf(this);
+            return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+        }
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
+        setAttribute(name, value) { this.attrs[name] = String(value); }
+        appendChild(child) {
+            if (child.parentNode) child.parentNode.removeChild(child);
+            child.parentNode = this;
+            this.children.push(child);
+            return child;
+        }
+        insertBefore(child, ref) {
+            if (child.parentNode) child.parentNode.removeChild(child);
+            child.parentNode = this;
+            const idx = ref ? this.children.indexOf(ref) : -1;
+            if (idx === -1) this.children.push(child);
+            else this.children.splice(idx, 0, child);
+            return child;
+        }
+        removeChild(child) {
+            const idx = this.children.indexOf(child);
+            if (idx !== -1) {
+                this.children.splice(idx, 1);
+                child.parentNode = null;
+            }
+            return child;
+        }
+        addEventListener(type, fn) {
+            (this.listeners[type] ||= []).push(fn);
+        }
+        dispatch(type, event = {}) {
+            event.target = event.target || this;
+            event.preventDefault = event.preventDefault || (() => {});
+            event.stopPropagation = event.stopPropagation || (() => { event._stopped = true; });
+            let cur = this;
+            while (cur && !event._stopped) {
+                for (const fn of (cur.listeners[type] || [])) fn(event);
+                cur = cur.parentNode;
+            }
+        }
+        click() { this.dispatch('click', {}); }
+        _matchesSimple(selector) {
+            const s = selector.trim();
+            if (s === '.actionSheet') return this.classList.contains('actionSheet');
+            if (s === '.actionSheetScroller') return this.classList.contains('actionSheetScroller');
+            if (s === '.actionSheetContent') return this.classList.contains('actionSheetContent');
+            if (s === '.actionSheetTitle') return this.classList.contains('actionSheetTitle');
+            if (s === '.actionSheetMenuItem') return this.classList.contains('actionSheetMenuItem');
+            if (s === '.actionSheetMenuItem[data-id="delete"]') return this.classList.contains('actionSheetMenuItem') && this.getAttribute('data-id') === 'delete';
+            if (s === '[data-mediarow-action="remove-continue-watching"]') return this.getAttribute('data-mediarow-action') === 'remove-continue-watching';
+            if (s === '.sectionTitle') return this.classList.contains('sectionTitle');
+            if (s === '.itemProgressBar') return this.classList.contains('itemProgressBar');
+            if (s === '.card') return this.classList.contains('card');
+            if (s === '.btnCloseActionSheet') return this.classList.contains('btnCloseActionSheet');
+            if (s === '.dialogBackdropOpened') return this.classList.contains('dialogBackdropOpened');
+            if (s === '[data-id]') return this.getAttribute('data-id') !== null;
+            if (s === 'a.sectionTitleTextButton') return this.tagName === 'A' && this.classList.contains('sectionTitleTextButton');
+            if (s === '.sectionTitleContainer a[href]') return this.tagName === 'A' && this.getAttribute('href') !== null;
+            if (s === '.cardText-first') return this.classList.contains('cardText-first');
+            if (s === '.mediarowHomeCardTitle') return this.classList.contains('mediarowHomeCardTitle');
+            if (s === '.cardText') return this.classList.contains('cardText');
+            const cwCardMatch = /^\.verticalSection \.card\[data-id="(.+)"\]$/.exec(s);
+            if (cwCardMatch) {
+                let p = this.parentNode;
+                let inSection = false;
+                while (p) { if (p.classList.contains('verticalSection')) { inSection = true; break; } p = p.parentNode; }
+                return inSection && this.classList.contains('card') && this.getAttribute('data-id') === cwCardMatch[1];
+            }
+            return false;
+        }
+        querySelectorAll(selector) {
+            const parts = selector.split(',').map(p => p.trim());
+            const out = [];
+            const walk = node => {
+                for (const child of node.children) {
+                    if (parts.some(p => child._matchesSimple(p))) out.push(child);
+                    walk(child);
+                }
+            };
+            walk(this);
+            return out;
+        }
+        querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    }
+
+    const docListeners = {};
+    const doc = {
+        documentElement: null,
+        body: null,
+        createElement: tag => new FakeElement(tag),
+        addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); },
+        emit: (type, event) => { for (const fn of (docListeners[type] || [])) fn(event); },
+        querySelectorAll: selector => doc.body.querySelectorAll(selector),
+        querySelector: selector => doc.body.querySelector(selector)
+    };
+    doc.documentElement = new FakeElement('html');
+    doc.body = new FakeElement('body');
+    doc.documentElement.appendChild(doc.body);
+    return { doc, FakeElement };
+}
+
+function createActionSheetHarness(deleteOutcome = 'ok') {
+    const { doc, FakeElement } = createFakeDom();
+    const observerCallbacks = [];
+    const calls = [];
+    const toasts = [];
+    let homeRefreshes = 0;
+    const api = { getUrl: url => '/' + url, getCurrentUserId: () => 'user-a' };
+
+    class FakeMutationObserver {
+        constructor(cb) { this.cb = cb; observerCallbacks.push(cb); }
+        observe() {}
+        disconnect() {}
+    }
+
+    const context = vm.createContext({
+        Promise,
+        Date,
+        setTimeout: fn => fn(),
+        console: { warn() {}, debug() {} },
+        document: doc,
+        window: { MutationObserver: FakeMutationObserver, ApiClient: api },
+        getApiClient: () => api,
+        getUserId: () => 'user-a',
+        removeFromContinueWatchingRow: () => {},
+        showToast: message => toasts.push(message),
+        refreshHome: () => { homeRefreshes++; },
+        sendJson: (_api, method, url) => {
+            calls.push(method + ' ' + url);
+            return deleteOutcome === 'fail' ? Promise.reject(new Error('network')) : Promise.resolve(null);
+        }
+    });
+
+    const helperCode =
+        source.slice(source.indexOf('    function isAttached('), source.indexOf('    function getApiClient(')) +
+        slice('continueWatchingUrl', '    // Removes a title only from the Continue Watching row') +
+        slice('removeFromContinueWatching', '    function dismissTitle(') +
+        source.slice(source.indexOf('    function normalizeMenuText('), source.indexOf('    try {\r\n        watchContinueWatchingActionSheet(') !== -1
+            ? source.indexOf('    try {\r\n        watchContinueWatchingActionSheet(')
+            : source.indexOf('    try {\n        watchContinueWatchingActionSheet('));
+    vm.runInContext(helperCode, context);
+    const watcher = context.watchContinueWatchingActionSheet();
+
+    function buildStockSection({ title, monitor, linkHref, sectionClass = 'verticalSection', cardId, cardTitle, posTicks }) {
+        const section = new FakeElement('div', sectionClass);
+        const header = new FakeElement('div', 'sectionTitleContainer');
+        if (linkHref) {
+            const link = new FakeElement('a', 'sectionTitleTextButton', { href: linkHref });
+            link.appendChild(new FakeElement('h2', 'sectionTitle', {}, title));
+            header.appendChild(link);
+        } else {
+            header.appendChild(new FakeElement('h2', 'sectionTitle', {}, title));
+        }
+        section.appendChild(header);
+        const container = new FakeElement('div', 'itemsContainer', monitor ? { 'data-monitor': monitor } : {});
+        const cardAttrs = { 'data-id': cardId };
+        if (posTicks !== undefined) cardAttrs['data-positionticks'] = String(posTicks);
+        const card = new FakeElement('div', 'card overflowBackdropCard', cardAttrs);
+        card.appendChild(new FakeElement('div', 'cardText cardText-first', {}, cardTitle));
+        if (posTicks > 0) card.appendChild(new FakeElement('div', 'itemProgressBar'));
+        const menuBtn = new FakeElement('button', 'itemAction cardOverlayButton btnCardMenu', { 'data-action': 'menu' });
+        card.appendChild(menuBtn);
+        container.appendChild(card);
+        section.appendChild(container);
+        doc.body.appendChild(section);
+        return { section, container, card, menuBtn };
+    }
+
+    function openStockActionSheet(sheetTitle) {
+        const dialogContainer = new FakeElement('div', 'dialogContainer');
+        const sheet = new FakeElement('div', 'focuscontainer dialog actionSheet opened');
+        const content = new FakeElement('div', 'actionSheetContent');
+        if (sheetTitle) content.appendChild(new FakeElement('h1', 'actionSheetTitle', {}, sheetTitle));
+        const scroller = new FakeElement('div', 'actionSheetScroller');
+        const playBtn = new FakeElement('button', 'listItem listItem-button actionSheetMenuItem emby-button', { 'data-id': 'play' }, 'Play');
+        const deleteBtn = new FakeElement('button', 'listItem listItem-button actionSheetMenuItem emby-button', { 'data-id': 'delete' }, 'Delete');
+        scroller.appendChild(playBtn);
+        scroller.appendChild(deleteBtn);
+        content.appendChild(scroller);
+        sheet.appendChild(content);
+        dialogContainer.appendChild(sheet);
+        doc.body.appendChild(dialogContainer);
+        let closedByJellyfin = false;
+        sheet.addEventListener('click', e => {
+            if (e.target && e.target.classList.contains('actionSheetMenuItem')) {
+                closedByJellyfin = true;
+                if (dialogContainer.parentNode) dialogContainer.parentNode.removeChild(dialogContainer);
+            }
+        });
+        for (const cb of observerCallbacks) cb();
+        return { dialogContainer, sheet, scroller, playBtn, deleteBtn, wasClosedByJellyfin: () => closedByJellyfin };
+    }
+
+    return {
+        doc, context, watcher, calls, toasts,
+        homeRefreshes: () => homeRefreshes,
+        buildStockSection, openStockActionSheet,
+        triggerObserver: () => { for (const cb of observerCallbacks) cb(); }
+    };
+}
+
+test('classifyCardSection distinguishes Continue Watching from Next Up and normal library rows', () => {
+    const h = createActionSheetHarness();
+    const cwEn = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-1', cardTitle: 'Show', posTicks: 90000 });
+    const cwLocalized = h.buildStockSection({ title: 'Weiterschauen', monitor: 'videoplayback,markplayed', cardId: 'ep-2', cardTitle: 'Show', posTicks: 90000 });
+    const nextUp = h.buildStockSection({ title: 'Next Up', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-3', cardTitle: 'Show' });
+    const latest = h.buildStockSection({ title: 'Latest Movies', linkHref: '#/movies', cardId: 'mv-1', cardTitle: 'Movie', posTicks: 90000 });
+
+    assert.equal(h.context.classifyCardSection(cwEn.card), 'continueWatching');
+    assert.equal(h.context.classifyCardSection(cwLocalized.card), 'continueWatching');
+    assert.equal(h.context.classifyCardSection(nextUp.card), 'nextUp');
+    assert.equal(h.context.classifyCardSection(latest.card), null);
+});
+
+test('actionSheet injects Remove from Continue Watching once, calls DELETE, closes menu, and hides empty section without touching normal cards', async () => {
+    const h = createActionSheetHarness('ok');
+    const cw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-42', cardTitle: 'Breaking Bad', posTicks: 500000 });
+    const library = h.buildStockSection({ title: 'Latest TV Shows', linkHref: '#/tv', cardId: 'ep-42', cardTitle: 'Breaking Bad', posTicks: 500000 });
+
+    // Trigger stock three-dot menu on Continue Watching card.
+    h.doc.emit('click', { target: cw.menuBtn });
+    const menu = h.openStockActionSheet('Breaking Bad - S1:E2');
+    // Repeated observer fires must not duplicate the injected button.
+    h.triggerObserver();
+
+    const injected = menu.scroller.querySelectorAll('[data-mediarow-action="remove-continue-watching"]');
+    assert.equal(injected.length, 1);
+    const btn = injected[0];
+    assert.equal(btn.getAttribute('is'), 'emby-button');
+    assert.equal(btn.className, 'listItem listItem-button actionSheetMenuItem emby-button');
+    assert.equal(btn.children[1].children[0].textContent, 'Remove from Continue Watching');
+    // Placed right before Delete, leaving stock Play/Delete intact.
+    assert.equal(menu.scroller.children[0], menu.playBtn);
+    assert.equal(menu.scroller.children[1], btn);
+    assert.equal(menu.scroller.children[2], menu.deleteBtn);
+
+    // Clicking the injected item calls user-scoped DELETE, closes actionSheet, removes CW card, hides empty CW section, and preserves library card.
+    btn.click();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.deepEqual(h.calls, ['DELETE /Mediarow/Home/ContinueWatching/ep-42?userId=user-a']);
+    assert.equal(menu.wasClosedByJellyfin(), true);
+    assert.equal(menu.dialogContainer.parentNode, null);
+    assert.equal(cw.card.parentNode, null);
+    assert.equal(cw.section.classList.contains('hide'), true);
+    assert.equal(library.card.parentNode, library.container);
+    assert.ok(h.toasts.some(t => /Removed Breaking Bad from Continue Watching/.test(t)));
+});
+
+test('actionSheet does not inject Remove from Continue Watching on Next Up or normal library cards', () => {
+    const h = createActionSheetHarness('ok');
+    const nextUp = h.buildStockSection({ title: 'Next Up', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-99', cardTitle: 'Show' });
+    const latest = h.buildStockSection({ title: 'Latest Movies', linkHref: '#/movies', cardId: 'mv-99', cardTitle: 'Movie', posTicks: 1000 });
+
+    h.doc.emit('click', { target: nextUp.menuBtn });
+    const nextUpMenu = h.openStockActionSheet('Show - S1:E3');
+    assert.equal(nextUpMenu.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]'), null);
+
+    h.doc.emit('click', { target: latest.menuBtn });
+    const latestMenu = h.openStockActionSheet('Movie');
+    assert.equal(latestMenu.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]'), null);
+});
+
+test('actionSheet right-click works and restores stock card if DELETE fails', async () => {
+    const h = createActionSheetHarness('fail');
+    const cw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-77', cardTitle: 'Dark', posTicks: 300000 });
+
+    h.doc.emit('contextmenu', { target: cw.card });
+    const menu = h.openStockActionSheet('Dark - S1:E1');
+    const btn = menu.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]');
+    assert.ok(btn);
+
+    btn.click();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.deepEqual(h.calls, ['DELETE /Mediarow/Home/ContinueWatching/ep-77?userId=user-a']);
+    // Failed DELETE restores the stock Continue Watching card and un-hides the section.
+    assert.equal(cw.card.parentNode, cw.container);
+    assert.equal(cw.section.classList.contains('hide'), false);
+    assert.equal(h.homeRefreshes(), 1);
+});
