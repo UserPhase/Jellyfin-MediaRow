@@ -355,7 +355,128 @@ public sealed class MediarowHomeController : ControllerBase
         }
 
         _resumeTracker.DismissResumeItems(targetUserId, itemId, identity, relatedIds);
+        if (directNative == null || directNativeVisible)
+        {
+            _preferenceStore.HideContinueWatching(targetUserId, relatedIds);
+        }
+
         return NoContent();
+    }
+
+    /// <summary>
+    /// Non-destructively hides an item from the resolved user's Continue Watching row
+    /// (preserving native playback position and auto-restoring when played again).
+    /// </summary>
+    [HttpPost("ContinueWatching/Hide/{itemId:guid}")]
+    public IActionResult HideFromContinueWatching(
+        [FromRoute] Guid itemId,
+        [FromQuery] Guid userId = default)
+    {
+        if (itemId == Guid.Empty)
+        {
+            return BadRequest(new { Success = false, Error = "Item id is required." });
+        }
+
+        UserAccessResult access = _guard.Resolve(User, userId);
+        if (!access.Succeeded)
+        {
+            return Deny(access.Failure);
+        }
+
+        UserSessionContext session = access.Context!;
+        Guid targetUserId = session.UserId;
+
+        BaseItem? directNative = _libraryManager?.GetItemById(itemId);
+        if (directNative != null && !CanViewNative(session, directNative))
+        {
+            return NotFound(new { Success = false, Error = "Item not found or not accessible." });
+        }
+
+        BaseItemDto? tracked = _resumeTracker.GetTrackedItem(targetUserId, itemId);
+        BaseItemDto? cached = _itemCache.GetItem(itemId);
+        bool cachedVisible = cached != null && _guard.CanView(session, cached);
+        if (directNative == null && tracked == null && !cachedVisible)
+        {
+            return NotFound(new { Success = false, Error = "Item not found or not accessible." });
+        }
+
+        BaseItemDto? identity = directNative != null
+            ? VirtualPlaybackProgressFilter.BuildNativeIdentity(directNative, _libraryManager)
+            : tracked ?? cached;
+
+        var hiddenIds = new HashSet<Guid> { itemId };
+        if (identity != null)
+        {
+            foreach (Guid matchedVirtualId in _resumeTracker.GetMatchingItemIds(targetUserId, identity))
+            {
+                hiddenIds.Add(matchedVirtualId);
+            }
+
+            if (directNative == null)
+            {
+                foreach (BaseItem matchedNative in FindMatchingNativeItems(identity))
+                {
+                    if (CanViewNative(session, matchedNative))
+                    {
+                        hiddenIds.Add(matchedNative.Id);
+                    }
+                }
+            }
+        }
+
+        _preferenceStore.HideContinueWatching(targetUserId, hiddenIds);
+        _resumeTracker.DismissResumeItems(targetUserId, itemId, identity, hiddenIds);
+        return Ok(new { Success = true, ItemId = itemId });
+    }
+
+    /// <summary>
+    /// Non-destructively hides a series/episode from the resolved user's global Next Up row
+    /// (preserving watch history and auto-restoring when played again).
+    /// </summary>
+    [HttpPost("NextUp/Hide/{itemId:guid}")]
+    public IActionResult HideFromNextUp(
+        [FromRoute] Guid itemId,
+        [FromQuery] Guid userId = default)
+    {
+        if (itemId == Guid.Empty)
+        {
+            return BadRequest(new { Success = false, Error = "Item id is required." });
+        }
+
+        UserAccessResult access = _guard.Resolve(User, userId);
+        if (!access.Succeeded)
+        {
+            return Deny(access.Failure);
+        }
+
+        UserSessionContext session = access.Context!;
+        Guid targetUserId = session.UserId;
+
+        BaseItem? directNative = _libraryManager?.GetItemById(itemId);
+        if (directNative != null && !CanViewNative(session, directNative))
+        {
+            return NotFound(new { Success = false, Error = "Item not found or not accessible." });
+        }
+
+        BaseItemDto? cached = directNative == null ? _itemCache.GetItem(itemId) : null;
+        bool cachedVisible = cached != null && _guard.CanView(session, cached);
+        if (directNative == null && !cachedVisible)
+        {
+            return NotFound(new { Success = false, Error = "Item not found or not accessible." });
+        }
+
+        var hiddenIds = new HashSet<Guid> { itemId };
+        if (directNative is Episode nativeEpisode && nativeEpisode.SeriesId != Guid.Empty)
+        {
+            hiddenIds.Add(nativeEpisode.SeriesId);
+        }
+        else if (cached?.SeriesId is Guid cachedSeriesId && cachedSeriesId != Guid.Empty)
+        {
+            hiddenIds.Add(cachedSeriesId);
+        }
+
+        _preferenceStore.HideNextUp(targetUserId, hiddenIds);
+        return Ok(new { Success = true, ItemId = itemId });
     }
 
     /// <summary>

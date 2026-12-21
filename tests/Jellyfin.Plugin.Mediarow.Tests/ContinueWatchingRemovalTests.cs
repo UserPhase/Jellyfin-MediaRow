@@ -354,6 +354,128 @@ public sealed class ContinueWatchingRemovalTests
         // Hidden native item -> 204 without writing to UserPreferenceStore.
         Assert.IsType<NoContentResult>(f.CreateHomeController(f.UserA, tracker, manager, store).RemoveFromNextUp(hiddenEpisode.Id, f.UserA.Id));
         Assert.Empty(store.Get(f.UserA.Id).HiddenNextUpIds);
+
+        // POST Hide endpoints return 404 for hidden native items without mutating UserPreferenceStore.
+        Assert.IsType<NotFoundObjectResult>(f.CreateHomeController(f.UserA, tracker, manager, store).HideFromContinueWatching(hiddenEpisode.Id, f.UserA.Id));
+        Assert.IsType<NotFoundObjectResult>(f.CreateHomeController(f.UserA, tracker, manager, store).HideFromNextUp(hiddenEpisode.Id, f.UserA.Id));
+        Assert.Empty(store.Get(f.UserA.Id).HiddenContinueWatchingIds);
+        Assert.Empty(store.Get(f.UserA.Id).HiddenNextUpIds);
+    }
+
+    [Fact]
+    public async Task PostHideEndpointsFilterResumeNextUpAndHomeScreenSectionsNonDestructivelyAndAutoUnhideOnPlaybackStart()
+    {
+        using var f = new Fixture();
+        var cwSeriesId = Guid.NewGuid();
+        var cwEpisode = new VisibleEpisode
+        {
+            Id = Guid.NewGuid(),
+            Name = "Smallville S10E03",
+            SeriesId = cwSeriesId,
+            SeriesName = "Smallville",
+            ParentIndexNumber = 10,
+            IndexNumber = 3,
+            RunTimeTicks = 25_000_000
+        };
+        var nextUpSeriesId = Guid.NewGuid();
+        var nextUpEpisode = new VisibleEpisode
+        {
+            Id = Guid.NewGuid(),
+            Name = "Dutton Ranch S1E2",
+            SeriesId = nextUpSeriesId,
+            SeriesName = "Dutton Ranch",
+            ParentIndexNumber = 1,
+            IndexNumber = 2,
+            RunTimeTicks = 30_000_000
+        };
+        f.LibraryItems[cwEpisode.Id] = cwEpisode;
+        f.LibraryItems[nextUpEpisode.Id] = nextUpEpisode;
+        f.SetNativeUserData(f.UserA.Id, cwEpisode.Id, new UserItemData { Key = "cw", PlaybackPositionTicks = 12_000_000 });
+
+        var store = new UserPreferenceStore(f.Root, NullLogger<UserPreferenceStore>.Instance);
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        var controller = f.CreateHomeController(f.UserA, tracker, f.CreateManager(tracker), store);
+
+        Assert.IsType<OkObjectResult>(controller.HideFromContinueWatching(cwEpisode.Id, f.UserA.Id));
+        Assert.IsType<OkObjectResult>(controller.HideFromNextUp(nextUpEpisode.Id, f.UserA.Id));
+
+        // Non-destructive: native playback position is preserved while hidden from Continue Watching.
+        Assert.Equal(12_000_000, f.GetNativeUserData(f.UserA.Id, cwEpisode.Id).PlaybackPositionTicks);
+
+        var reloaded = new UserPreferenceStore(f.Root, NullLogger<UserPreferenceStore>.Instance);
+        Assert.Contains(cwEpisode.Id, reloaded.Get(f.UserA.Id).HiddenContinueWatchingIds);
+        Assert.Contains(nextUpSeriesId, reloaded.Get(f.UserA.Id).HiddenNextUpIds);
+        Assert.Empty(reloaded.Get(f.UserB.Id).HiddenContinueWatchingIds);
+        Assert.Empty(reloaded.Get(f.UserB.Id).HiddenNextUpIds);
+
+        var otherDto = new BaseItemDto { Id = Guid.NewGuid(), SeriesId = Guid.NewGuid(), Name = "Other", UserData = new UserItemDataDto { Key = "other", PlaybackPositionTicks = 5_000_000 } };
+        var cwDto = new BaseItemDto { Id = cwEpisode.Id, SeriesId = cwSeriesId, Name = cwEpisode.Name, UserData = new UserItemDataDto { Key = "cw", PlaybackPositionTicks = 12_000_000 } };
+        var nextUpDto = new BaseItemDto { Id = nextUpEpisode.Id, SeriesId = nextUpSeriesId, Name = nextUpEpisode.Name };
+
+        var visibilityFilter = new HomeRowVisibilityFilter(store, f.Guard());
+
+        // 1. Native Items.GetResumeItems strips hidden CW item for User A, keeps for User B.
+        var resumeA = f.ActionContext(f.UserA, "Items", "GetResumeItems", new() { ["userId"] = f.UserA.Id });
+        ActionExecutedContext? execResumeA = null;
+        await visibilityFilter.OnActionExecutionAsync(resumeA, () =>
+        {
+            execResumeA = new ActionExecutedContext(resumeA, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>([cwDto, otherDto]) { TotalRecordCount = 2 })
+            };
+            return Task.FromResult(execResumeA);
+        });
+        var resResumeA = Assert.IsType<QueryResult<BaseItemDto>>(Assert.IsType<OkObjectResult>(execResumeA!.Result).Value);
+        Assert.Single(resResumeA.Items);
+        Assert.Equal(otherDto.Id, resResumeA.Items[0].Id);
+        Assert.Equal(1, resResumeA.TotalRecordCount);
+
+        var resumeB = f.ActionContext(f.UserB, "Items", "GetResumeItems", new() { ["userId"] = f.UserB.Id });
+        ActionExecutedContext? execResumeB = null;
+        await visibilityFilter.OnActionExecutionAsync(resumeB, () =>
+        {
+            execResumeB = new ActionExecutedContext(resumeB, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>([cwDto, otherDto]) { TotalRecordCount = 2 })
+            };
+            return Task.FromResult(execResumeB);
+        });
+        Assert.Equal(2, Assert.IsType<QueryResult<BaseItemDto>>(Assert.IsType<OkObjectResult>(execResumeB!.Result).Value).Items.Count);
+
+        // 2. Home Screen Sections combined ContinueWatchingNextUp row strips both scoped hides without cross-hiding.
+        var hssMixed = f.ActionContext(f.UserA, "HomeScreen", "GetSectionContent", new() { ["sectionType"] = "ContinueWatchingNextUp" });
+        ActionExecutedContext? execMixed = null;
+        await visibilityFilter.OnActionExecutionAsync(hssMixed, () =>
+        {
+            execMixed = new ActionExecutedContext(hssMixed, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>([cwDto, nextUpDto, otherDto]) { TotalRecordCount = 3 })
+            };
+            return Task.FromResult(execMixed);
+        });
+        var resMixed = Assert.IsType<QueryResult<BaseItemDto>>(Assert.IsType<OkObjectResult>(execMixed!.Result).Value);
+        Assert.Single(resMixed.Items);
+        Assert.Equal(otherDto.Id, resMixed.Items[0].Id);
+
+        // 3. Single-series TvShows.GetNextUp (series Play button) is NOT blocked by global Next Up hide.
+        var seriesNextUp = f.ActionContext(f.UserA, "TvShows", "GetNextUp", new() { ["userId"] = f.UserA.Id, ["seriesId"] = nextUpSeriesId });
+        ActionExecutedContext? execSeriesNextUp = null;
+        await visibilityFilter.OnActionExecutionAsync(seriesNextUp, () =>
+        {
+            execSeriesNextUp = new ActionExecutedContext(seriesNextUp, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>([nextUpDto]) { TotalRecordCount = 1 })
+            };
+            return Task.FromResult(execSeriesNextUp);
+        });
+        Assert.Single(Assert.IsType<QueryResult<BaseItemDto>>(Assert.IsType<OkObjectResult>(execSeriesNextUp!.Result).Value).Items);
+
+        // 4. PlaybackStartEventArgs consumer automatically un-hides both on replay from any client.
+        var consumer = new HomeRowPlaybackStartConsumer(store, tracker, f.Library, NullLogger<HomeRowPlaybackStartConsumer>.Instance);
+        await consumer.OnEvent(new PlaybackStartEventArgs { Item = cwEpisode, Users = [f.UserA] });
+        await consumer.OnEvent(new PlaybackStartEventArgs { Item = nextUpEpisode, Users = [f.UserA] });
+        Assert.Empty(store.Get(f.UserA.Id).HiddenContinueWatchingIds);
+        Assert.Empty(store.Get(f.UserA.Id).HiddenNextUpIds);
     }
 
     private sealed class VisibleMovie : Movie

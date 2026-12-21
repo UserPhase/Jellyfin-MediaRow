@@ -131,6 +131,7 @@ function createFakeDom() {
             this.classList = new ClassList(this);
             this.attrs = { ...attrs };
             this.textContent = text;
+            this.style = {};
             this.children = [];
             this.parentNode = null;
             this.listeners = {};
@@ -212,14 +213,16 @@ function createFakeDom() {
             if (s === '.btnCloseActionSheet') return this.classList.contains('btnCloseActionSheet');
             if (s === '.dialogBackdropOpened') return this.classList.contains('dialogBackdropOpened');
             if (s === '[data-id]') return this.getAttribute('data-id') !== null;
+            if (s === '[data-itemid]') return this.getAttribute('data-itemid') !== null;
             if (s === 'a.sectionTitleTextButton') return this.tagName === 'A' && this.classList.contains('sectionTitleTextButton');
             if (s === '.sectionTitleContainer a[href]') return this.tagName === 'A' && this.getAttribute('href') !== null;
             if (s === '.cardText-first') return this.classList.contains('cardText-first');
             if (s === '.mediarowHomeCardTitle') return this.classList.contains('mediarowHomeCardTitle');
             if (s === '.cardText') return this.classList.contains('cardText');
-            const directCardMatch = /^\.card\[data-id="(.+)"\]$/.exec(s);
+            const directCardMatch = /^\.card\[data-(?:id|itemid)="(.+)"\]$/.exec(s);
             if (directCardMatch) {
-                return this.classList.contains('card') && this.getAttribute('data-id') === directCardMatch[1];
+                return this.classList.contains('card') &&
+                    (this.getAttribute('data-id') === directCardMatch[1] || this.getAttribute('data-itemid') === directCardMatch[1]);
             }
             const cwCardMatch = /^\.verticalSection \.card\[data-id="(.+)"\]$/.exec(s);
             if (cwCardMatch) {
@@ -398,15 +401,18 @@ test('actionSheet injects Remove from Continue Watching once, calls DELETE, clos
     assert.equal(menu.scroller.children[1], btn);
     assert.equal(menu.scroller.children[2], menu.deleteBtn);
 
-    // Clicking the injected item calls user-scoped DELETE, closes actionSheet, removes CW card, hides empty CW section, and preserves library card.
+    // Clicking the injected item calls user-scoped POST Hide, closes actionSheet, hides CW card & empty CW section, and preserves library card.
     btn.click();
     await new Promise(resolve => setImmediate(resolve));
 
-    assert.deepEqual(h.calls, ['DELETE /Mediarow/Home/ContinueWatching/ep-42?userId=user-a']);
+    assert.deepEqual(h.calls, ['POST /Mediarow/Home/ContinueWatching/Hide/ep-42?userId=user-a']);
     assert.equal(menu.wasClosedByJellyfin(), true);
     assert.equal(menu.dialogContainer.parentNode, null);
-    assert.equal(cw.card.parentNode, null);
+    assert.equal(cw.card.style.display, 'none');
+    assert.equal(cw.card.getAttribute('data-mediarow-hidden'), 'true');
+    assert.equal(cw.section.style.display, 'none');
     assert.equal(cw.section.classList.contains('hide'), true);
+    assert.equal(library.card.style.display, undefined);
     assert.equal(library.card.parentNode, library.container);
     assert.ok(h.toasts.some(t => /Removed Breaking Bad from Continue Watching/.test(t)));
 });
@@ -437,9 +443,11 @@ test('actionSheet injects Remove from Next Up on Next Up cards and leaves normal
     injected[0].click();
     await new Promise(resolve => setImmediate(resolve));
 
-    assert.deepEqual(h.calls, ['DELETE /Mediarow/Home/NextUp/ep-99?userId=user-a']);
-    assert.equal(nextUp.card.parentNode, null);
+    assert.deepEqual(h.calls, ['POST /Mediarow/Home/NextUp/Hide/ep-99?userId=user-a']);
+    assert.equal(nextUp.card.style.display, 'none');
+    assert.equal(nextUp.section.style.display, 'none');
     assert.equal(nextUp.section.classList.contains('hide'), true);
+    assert.equal(latest.card.style.display, undefined);
     assert.equal(latest.card.parentNode, latest.container);
     assert.ok(h.toasts.some(t => /Removed Dutton Ranch from Next Up/.test(t)));
 
@@ -466,7 +474,7 @@ test('reused actionSheet strips stale Remove button when opened on a normal libr
     assert.equal(reusedSheet.scroller.querySelector('[data-mediarow-action="remove-next-up"]'), null);
 });
 
-test('actionSheet right-click works and restores stock card if Continue Watching or Next Up DELETE fails', async () => {
+test('actionSheet right-click waits for server confirmation and never fakes Removed toast or hides card on failure', async () => {
     const h = createActionSheetHarness('fail');
     const cw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-77', cardTitle: 'Dark', posTicks: 300000 });
     const nextUp = h.buildStockSection({ title: 'Next Up', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-78', cardTitle: 'Lost' });
@@ -479,10 +487,11 @@ test('actionSheet right-click works and restores stock card if Continue Watching
     btn.click();
     await new Promise(resolve => setImmediate(resolve));
 
-    assert.deepEqual(h.calls, ['DELETE /Mediarow/Home/ContinueWatching/ep-77?userId=user-a']);
-    assert.equal(cw.card.parentNode, cw.container);
+    assert.deepEqual(h.calls, ['POST /Mediarow/Home/ContinueWatching/Hide/ep-77?userId=user-a']);
+    assert.equal(cw.card.style.display, undefined);
     assert.equal(cw.section.classList.contains('hide'), false);
-    assert.equal(h.homeRefreshes(), 1);
+    assert.equal(h.toasts.some(t => /^Removed /.test(t)), false);
+    assert.ok(h.toasts.some(t => /Could not remove Dark from Continue Watching/.test(t)));
 
     h.doc.emit('contextmenu', { target: nextUp.card });
     const nextUpMenu = h.openStockActionSheet('Lost - S1:E2');
@@ -493,9 +502,11 @@ test('actionSheet right-click works and restores stock card if Continue Watching
     await new Promise(resolve => setImmediate(resolve));
 
     assert.deepEqual(h.calls, [
-        'DELETE /Mediarow/Home/ContinueWatching/ep-77?userId=user-a',
-        'DELETE /Mediarow/Home/NextUp/ep-78?userId=user-a'
+        'POST /Mediarow/Home/ContinueWatching/Hide/ep-77?userId=user-a',
+        'POST /Mediarow/Home/NextUp/Hide/ep-78?userId=user-a'
     ]);
-    assert.equal(nextUp.card.parentNode, nextUp.container);
+    assert.equal(nextUp.card.style.display, undefined);
     assert.equal(nextUp.section.classList.contains('hide'), false);
+    assert.equal(h.toasts.some(t => /^Removed /.test(t)), false);
+    assert.ok(h.toasts.some(t => /Could not remove Lost from Next Up/.test(t)));
 });

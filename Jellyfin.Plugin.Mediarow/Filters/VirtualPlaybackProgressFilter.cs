@@ -115,6 +115,7 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
                         unhideIds.Add(cachedSeriesId);
                     }
 
+                    _preferenceStore.UnhideContinueWatching(userId, unhideIds);
                     _preferenceStore.UnhideNextUp(userId, unhideIds);
                 }
             }

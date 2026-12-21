@@ -185,23 +185,29 @@
     // JSON request through Jellyfin's ApiClient (adds auth headers); plain fetch for clients without ajax().
     // A 204 / empty body resolves to null.
     function sendJson(apiClient, method, url, body, extraHeaders) {
-        var payload = JSON.stringify(body === undefined ? {} : body);
         var expectsBody = method !== 'DELETE';
+        var hasBody = method !== 'DELETE' || body !== undefined;
+        var payload = hasBody ? JSON.stringify(body === undefined ? {} : body) : undefined;
         if (apiClient.ajax) {
             var ajaxOptions = {
                 url: url,
                 type: method,
-                data: payload,
-                contentType: 'application/json; charset=utf-8',
                 dataType: expectsBody ? 'json' : undefined
             };
+            if (hasBody) {
+                ajaxOptions.data = payload;
+                ajaxOptions.contentType = 'application/json; charset=utf-8';
+            }
             if (extraHeaders) {
                 ajaxOptions.headers = extraHeaders;
             }
             return apiClient.ajax(ajaxOptions);
         }
 
-        var headers = { 'Content-Type': 'application/json' };
+        var headers = {};
+        if (hasBody) {
+            headers['Content-Type'] = 'application/json';
+        }
         if (extraHeaders) {
             for (var key in extraHeaders) {
                 if (Object.prototype.hasOwnProperty.call(extraHeaders, key)) {
@@ -216,12 +222,16 @@
             headers.Authorization = 'MediaBrowser Token="' + accessToken + '"';
         }
 
-        return fetch(url, {
+        var fetchOptions = {
             method: method,
             credentials: 'same-origin',
-            headers: headers,
-            body: payload
-        }).then(function (response) {
+            headers: headers
+        };
+        if (hasBody) {
+            fetchOptions.body = payload;
+        }
+
+        return fetch(url, fetchOptions).then(function (response) {
             if (!response.ok) {
                 return response.text().then(function (text) {
                     var error = new Error(method + ' failed: ' + response.status);
@@ -1715,12 +1725,12 @@
         if (!card || !card.getAttribute) {
             return null;
         }
-        var id = card.getAttribute('data-id') || card.getAttribute('data-mediarow-item');
+        var id = card.getAttribute('data-id') || card.getAttribute('data-itemid') || card.getAttribute('data-mediarow-item');
         if (id) {
             return id;
         }
-        var inner = card.querySelector ? card.querySelector('[data-id]') : null;
-        return inner && inner.getAttribute ? inner.getAttribute('data-id') : null;
+        var inner = card.querySelector ? card.querySelector('[data-id], [data-itemid]') : null;
+        return inner && inner.getAttribute ? (inner.getAttribute('data-id') || inner.getAttribute('data-itemid')) : null;
     }
 
     function extractCardTitle(card) {
@@ -1806,76 +1816,92 @@
         return null;
     }
 
-    function nextUpUrl(apiClient, itemId) {
-        return apiClient.getUrl('Mediarow/Home/NextUp/' + encodeURIComponent(itemId) + '?userId=' + encodeURIComponent(getUserId(apiClient)));
+    function continueWatchingHideUrl(apiClient, itemId) {
+        return apiClient.getUrl('Mediarow/Home/ContinueWatching/Hide/' + encodeURIComponent(itemId) + '?userId=' + encodeURIComponent(getUserId(apiClient)));
     }
 
-    function removeFromNextUp(apiClient, item) {
-        var name = (item && item.Name) || 'This title';
-        var url = nextUpUrl(apiClient, item.Id);
-        showToast('Removed ' + name + ' from Next Up.');
-        return Promise.resolve(sendJson(apiClient, 'DELETE', url)).then(function () {
-            return true;
-        }, function (error) {
-            console.warn('Mediarow could not remove from Next Up', error);
-            showToast('Could not remove ' + name + ' from Next Up. Try again.');
-            return false;
+    function nextUpHideUrl(apiClient, itemId) {
+        return apiClient.getUrl('Mediarow/Home/NextUp/Hide/' + encodeURIComponent(itemId) + '?userId=' + encodeURIComponent(getUserId(apiClient)));
+    }
+
+    function hideSectionIfEmpty(section) {
+        if (!section || !section.querySelectorAll) {
+            return;
+        }
+        var cards = Array.prototype.slice.call(section.querySelectorAll('.card'));
+        var visibleCount = 0;
+        cards.forEach(function (card) {
+            if (!card) {
+                return;
+            }
+            if (card.getAttribute && card.getAttribute('data-mediarow-hidden') === 'true') {
+                return;
+            }
+            if (card.style && card.style.display === 'none') {
+                return;
+            }
+            if (card.classList && card.classList.contains('hide')) {
+                return;
+            }
+            visibleCount++;
         });
+        if (visibleCount === 0) {
+            if (section.style) {
+                section.style.display = 'none';
+            }
+            if (section.classList && !section.classList.contains('hide')) {
+                section.classList.add('hide');
+            }
+        }
     }
 
-    function removeStockSectionCard(itemId, sourceCard, sectionKind) {
+    function hideStockSectionCard(itemId, sourceCard, sectionKind) {
         var safeId = escapeAttrSelector(itemId);
         var targets = [];
-        if (sourceCard && sourceCard.parentNode && classifyCardSection(sourceCard) === sectionKind) {
+        if (sourceCard && isAttached(sourceCard) && classifyCardSection(sourceCard) === sectionKind) {
             targets.push(sourceCard);
         }
-        if (document && document.querySelectorAll) {
-            Array.prototype.slice.call(document.querySelectorAll('.card[data-id="' + safeId + '"]')).forEach(function (card) {
+        if (!targets.length && document && document.querySelectorAll) {
+            Array.prototype.slice.call(document.querySelectorAll('.card[data-id="' + safeId + '"], .card[data-itemid="' + safeId + '"]')).forEach(function (card) {
                 if (targets.indexOf(card) === -1 && classifyCardSection(card) === sectionKind) {
                     targets.push(card);
                 }
             });
         }
 
-        var removed = [];
         targets.forEach(function (card) {
-            var parent = card.parentNode;
-            if (!parent) {
-                return;
+            if (card.style) {
+                card.style.display = 'none';
             }
-            var nextSibling = card.nextSibling || null;
-            var section = findHomeSectionForCard(card);
-            var hidSection = false;
-            parent.removeChild(card);
-            if (section && section.classList && section.querySelectorAll && section.querySelectorAll('.card').length === 0) {
-                if (!section.classList.contains('hide')) {
-                    section.classList.add('hide');
-                    hidSection = true;
-                }
+            if (card.setAttribute) {
+                card.setAttribute('data-mediarow-hidden', 'true');
             }
-            removed.push({
-                card: card,
-                parent: parent,
-                nextSibling: nextSibling,
-                section: section,
-                hidSection: hidSection
-            });
+            if (card.classList) {
+                card.classList.add('hide');
+            }
+            hideSectionIfEmpty(findHomeSectionForCard(card));
         });
-        return removed;
+        return targets;
     }
 
-    function restoreRemovedStockCards(removed) {
-        (removed || []).forEach(function (entry) {
-            if (entry.section && entry.hidSection && entry.section.classList) {
-                entry.section.classList.remove('hide');
+    // Waits for server confirmation before hiding the card and showing the confirmation toast
+    // so a failed request never claims the title was removed.
+    function hideFromHomeSurface(apiClient, item, sourceCard, sectionKind) {
+        var isNextUp = sectionKind === 'nextUp';
+        var surfaceLabel = isNextUp ? 'Next Up' : 'Continue Watching';
+        var name = (item && item.Name) || 'This title';
+        var url = isNextUp ? nextUpHideUrl(apiClient, item.Id) : continueWatchingHideUrl(apiClient, item.Id);
+        return Promise.resolve(sendJson(apiClient, 'POST', url, {})).then(function () {
+            hideStockSectionCard(item.Id, sourceCard, sectionKind);
+            if (!isNextUp && typeof removeFromContinueWatchingRow === 'function') {
+                removeFromContinueWatchingRow(apiClient, item.Id);
             }
-            if (entry.parent && !entry.card.parentNode) {
-                if (entry.nextSibling && entry.nextSibling.parentNode === entry.parent) {
-                    entry.parent.insertBefore(entry.card, entry.nextSibling);
-                } else {
-                    entry.parent.appendChild(entry.card);
-                }
-            }
+            showToast('Removed ' + name + ' from ' + surfaceLabel + '.');
+            return true;
+        }, function (error) {
+            console.warn('Mediarow could not remove from ' + surfaceLabel, error);
+            showToast('Could not remove ' + name + ' from ' + surfaceLabel + '. Try again.');
+            return false;
         });
     }
 
@@ -2132,18 +2158,10 @@
             var dataId = isNextUp ? 'mediarow-remove-next-up' : 'mediarow-remove-continue-watching';
 
             var menuItem = createActionSheetRemoveItem(label, actionAttr, dataId, ctx.itemId, ctx.sectionKind, sampleItem, function () {
-                var removed = removeStockSectionCard(ctx.itemId, ctx.card, ctx.sectionKind);
                 setTimeout(function () {
                     closeActionSheetIfOpen(sheet);
                 }, 50);
-                var request = isNextUp
-                    ? removeFromNextUp(apiClient, { Id: ctx.itemId, Name: displayName })
-                    : removeFromContinueWatching(apiClient, { Id: ctx.itemId, Name: displayName });
-                request.then(function (ok) {
-                    if (!ok) {
-                        restoreRemovedStockCards(removed);
-                    }
-                });
+                hideFromHomeSurface(apiClient, { Id: ctx.itemId, Name: displayName }, ctx.card, ctx.sectionKind);
             });
 
             var deleteItem = scroller.querySelector('.actionSheetMenuItem[data-id="delete"], [role="menuitem"][data-id="delete"]');
@@ -2173,6 +2191,16 @@
         }
 
         if (document && document.addEventListener) {
+            document.addEventListener('mousedown', function (event) {
+                if (!event || isInsideOpenMenu(event.target)) {
+                    return;
+                }
+                var card = findCardForElement(event.target);
+                if (card && findMenuTriggerTarget(event.target, card.parentNode)) {
+                    captureFromCard(card);
+                }
+            }, true);
+
             document.addEventListener('pointerdown', function (event) {
                 if (!event || isInsideOpenMenu(event.target)) {
                     return;

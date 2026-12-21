@@ -19,6 +19,9 @@ public sealed class UserHomePreferences
     /// <summary>Titles the user dismissed with "Not interested".</summary>
     public List<NotInterestedEntry> NotInterested { get; set; } = new();
 
+    /// <summary>Item ids the user removed from Continue Watching (auto-cleared when played again).</summary>
+    public List<Guid> HiddenContinueWatchingIds { get; set; } = new();
+
     /// <summary>Series or item ids the user removed from Next Up (auto-cleared when played again).</summary>
     public List<Guid> HiddenNextUpIds { get; set; } = new();
 
@@ -36,6 +39,7 @@ public sealed class UserHomePreferences
         HiddenSections = new List<string>(HiddenSections),
         HideWatched = HideWatched,
         NotInterested = NotInterested.Select(entry => entry.Clone()).ToList(),
+        HiddenContinueWatchingIds = new List<Guid>(HiddenContinueWatchingIds),
         HiddenNextUpIds = new List<Guid>(HiddenNextUpIds),
         LegacyEnabledSections = LegacyEnabledSections == null ? null : new List<string>(LegacyEnabledSections),
         UpdatedUtc = UpdatedUtc

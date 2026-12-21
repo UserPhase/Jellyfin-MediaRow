@@ -14,6 +14,7 @@ public sealed class UserPreferenceStore
     public const string FileName = "user-preferences.json";
     public const string LegacyFileName = "home-sections-users.json";
     public const int MaxNotInterested = 2000;
+    public const int MaxHiddenContinueWatching = 500;
     public const int MaxHiddenNextUp = 500;
     public const int MaxSectionIds = 200;
     public const int MaxSectionIdLength = 200;
@@ -107,7 +108,19 @@ public sealed class UserPreferenceStore
     public UserHomePreferences RemoveNotInterested(Guid userId, Guid itemId) =>
         Update(userId, new UserPreferencesUpdate { RemoveNotInterested = new List<Guid> { itemId } });
 
-    public UserHomePreferences HideNextUp(Guid userId, IEnumerable<Guid> itemIds)
+    public UserHomePreferences HideContinueWatching(Guid userId, IEnumerable<Guid> itemIds) =>
+        HideScopedIds(userId, itemIds, p => p.HiddenContinueWatchingIds, MaxHiddenContinueWatching);
+
+    public UserHomePreferences UnhideContinueWatching(Guid userId, IEnumerable<Guid> itemIds) =>
+        UnhideScopedIds(userId, itemIds, p => p.HiddenContinueWatchingIds);
+
+    public UserHomePreferences HideNextUp(Guid userId, IEnumerable<Guid> itemIds) =>
+        HideScopedIds(userId, itemIds, p => p.HiddenNextUpIds, MaxHiddenNextUp);
+
+    public UserHomePreferences UnhideNextUp(Guid userId, IEnumerable<Guid> itemIds) =>
+        UnhideScopedIds(userId, itemIds, p => p.HiddenNextUpIds);
+
+    private UserHomePreferences HideScopedIds(Guid userId, IEnumerable<Guid> itemIds, Func<UserHomePreferences, List<Guid>> selector, int maxCount)
     {
         var ids = itemIds.Where(id => id != Guid.Empty).Distinct().ToArray();
         if (ids.Length == 0)
@@ -117,20 +130,21 @@ public sealed class UserPreferenceStore
 
         return Mutate(userId, preferences =>
         {
+            List<Guid> list = selector(preferences);
             foreach (Guid id in ids)
             {
-                preferences.HiddenNextUpIds.Remove(id);
-                preferences.HiddenNextUpIds.Add(id);
+                list.Remove(id);
+                list.Add(id);
             }
 
-            if (preferences.HiddenNextUpIds.Count > MaxHiddenNextUp)
+            if (list.Count > maxCount)
             {
-                preferences.HiddenNextUpIds.RemoveRange(0, preferences.HiddenNextUpIds.Count - MaxHiddenNextUp);
+                list.RemoveRange(0, list.Count - maxCount);
             }
         });
     }
 
-    public UserHomePreferences UnhideNextUp(Guid userId, IEnumerable<Guid> itemIds)
+    private UserHomePreferences UnhideScopedIds(Guid userId, IEnumerable<Guid> itemIds, Func<UserHomePreferences, List<Guid>> selector)
     {
         if (userId == Guid.Empty)
         {
@@ -146,7 +160,7 @@ public sealed class UserPreferenceStore
         lock (_syncRoot)
         {
             if (!_preferences.TryGetValue(userId, out UserHomePreferences? existing) ||
-                !existing.HiddenNextUpIds.Any(ids.Contains))
+                !selector(existing).Any(ids.Contains))
             {
                 return existing?.Clone() ?? new UserHomePreferences();
             }
@@ -154,7 +168,7 @@ public sealed class UserPreferenceStore
 
         return Mutate(userId, preferences =>
         {
-            preferences.HiddenNextUpIds.RemoveAll(ids.Contains);
+            selector(preferences).RemoveAll(ids.Contains);
         });
     }
 

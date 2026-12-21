@@ -91,6 +91,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<SkipSegmentService>();
         services.AddSingleton<SkipSegmentFilter>();
         services.AddScoped<MediaBrowser.Controller.Events.IEventConsumer<PlaybackStartEventArgs>, LanguagePlaybackStartConsumer>();
+        services.AddScoped<MediaBrowser.Controller.Events.IEventConsumer<PlaybackStartEventArgs>, HomeRowPlaybackStartConsumer>();
         services.AddScoped<MediaBrowser.Controller.Events.IEventConsumer<PlaybackProgressEventArgs>, LanguageTrackChangeConsumer>();
         services.AddScoped<MediaBrowser.Controller.Events.IEventConsumer<PlaybackStopEventArgs>, LanguageTrackChangeConsumer>();
         services.AddSingleton<AppLibraryService>();
@@ -104,6 +105,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<SeasonEpisodeFilter>();
         services.AddSingleton<SubtitleFilter>();
         services.AddSingleton<VirtualPlaybackProgressFilter>();
+        services.AddSingleton<HomeRowVisibilityFilter>();
         services.AddSingleton<TemporaryItemActivityFilter>();
 
         // Register filters with MVC
@@ -121,6 +123,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
             options.Filters.AddService<SubtitleFilter>(order: 0);               // Handle subtitles for dynamic items
             options.Filters.AddService<VirtualPlaybackProgressFilter>(order: 1);
             options.Filters.AddService<SearchActionFilter>(order: 1);
+            options.Filters.AddService<HomeRowVisibilityFilter>(order: 2);
         });
 
         // Register scheduled tasks
