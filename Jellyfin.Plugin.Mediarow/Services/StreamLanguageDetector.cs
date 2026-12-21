@@ -117,19 +117,22 @@ public static partial class StreamLanguageDetector
             return (found, false);
         }
 
-        AddFlagLanguages(text, found);
-        foreach (Match match in WordRegex().Matches(text))
+        var span = text.AsSpan();
+        var nameLookup = NameToLanguage.GetAlternateLookup<ReadOnlySpan<char>>();
+        var tagLookup = TagToLanguage.GetAlternateLookup<ReadOnlySpan<char>>();
+        AddFlagLanguages(span, found);
+        foreach (var match in WordRegex().EnumerateMatches(span))
         {
-            var word = match.Value;
+            var word = span.Slice(match.Index, match.Length);
             // "ENG-SUBS" or "English Subtitles" describe subtitles, not audio.
-            if ((NameToLanguage.TryGetValue(word, out var named) || TagToLanguage.TryGetValue(word, out named)) &&
-                !SubtitleSuffixRegex().IsMatch(text.AsSpan(match.Index + match.Length).ToString()))
+            if ((nameLookup.TryGetValue(word, out var named) || tagLookup.TryGetValue(word, out named)) &&
+                !SubtitleSuffixRegex().IsMatch(span[(match.Index + match.Length)..]))
             {
                 found.Add(named);
             }
         }
 
-        return (found, MultiRegex().IsMatch(text));
+        return (found, MultiRegex().IsMatch(span));
     }
 
     /// <summary>
@@ -202,9 +205,11 @@ public static partial class StreamLanguageDetector
                 (Detect(stream.Title).Languages.Contains(code) || Detect(stream.DisplayTitle).Languages.Contains(code)));
     }
 
-    private static void AddFlagLanguages(string text, HashSet<string> found)
+    private static void AddFlagLanguages(ReadOnlySpan<char> text, HashSet<string> found)
     {
         // Flags are pairs of regional indicator symbols (U+1F1E6..U+1F1FF), two UTF-16 chars each.
+        var flagLookup = FlagToLanguage.GetAlternateLookup<ReadOnlySpan<char>>();
+        Span<char> country = stackalloc char[2];
         for (var i = 0; i + 3 < text.Length; i++)
         {
             if (!char.IsSurrogatePair(text[i], text[i + 1]) || !char.IsSurrogatePair(text[i + 2], text[i + 3]))
@@ -219,8 +224,9 @@ public static partial class StreamLanguageDetector
                 continue;
             }
 
-            var country = new string([(char)('A' + first), (char)('A' + second)]);
-            if (FlagToLanguage.TryGetValue(country, out var language))
+            country[0] = (char)('A' + first);
+            country[1] = (char)('A' + second);
+            if (flagLookup.TryGetValue(country, out var language))
             {
                 found.Add(language);
             }

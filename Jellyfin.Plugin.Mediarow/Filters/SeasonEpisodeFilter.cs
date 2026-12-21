@@ -403,8 +403,17 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
         });
     }
 
+    private static bool IsResumableDisabled(ActionExecutingContext context) =>
+        context.ActionArguments.TryGetValue("enableResumable", out var value) && value is bool enabled && !enabled;
+
     private async Task HandleGlobalNextUp(ActionExecutingContext context, ActionExecutionDelegate next)
     {
+        if (IsResumableDisabled(context))
+        {
+            await next();
+            return;
+        }
+
         var executed = await next();
         if (executed.Exception != null ||
             executed.Result is not ObjectResult { Value: QueryResult<BaseItemDto> result } ||
@@ -468,17 +477,20 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             {
                 if (!librarySeries.IsVisible(user, false) || !librarySeries.IsVisibleStandalone(user))
                 { context.Result = new NotFoundResult(); return; }
-                var resumeEpisode = _seriesResumeResolver?.FindResumeEpisode(user, librarySeries);
-                if (resumeEpisode != null && resumeEpisode.IsVisible(user, false) && resumeEpisode.IsVisibleStandalone(user))
+                if (!IsResumableDisabled(context))
                 {
-                    _nativeAioProvider?.PrefetchEpisodeStreams(resumeEpisode);
-                    _logger.LogDebug("[Mediarow] HandleGetNextUp: Returning in-progress episode {Name} for series {Id}", resumeEpisode.Name, librarySeries.Id);
-                    context.Result = new OkObjectResult(new QueryResult<BaseItemDto>
+                    var resumeEpisode = _seriesResumeResolver?.FindResumeEpisode(user, librarySeries);
+                    if (resumeEpisode != null && resumeEpisode.IsVisible(user, false) && resumeEpisode.IsVisibleStandalone(user))
                     {
-                        Items = [_dtoService.GetBaseItemDto(resumeEpisode, new DtoOptions(true), user)],
-                        TotalRecordCount = 1
-                    });
-                    return;
+                        _nativeAioProvider?.PrefetchEpisodeStreams(resumeEpisode);
+                        _logger.LogDebug("[Mediarow] HandleGetNextUp: Returning in-progress episode {Name} for series {Id}", resumeEpisode.Name, librarySeries.Id);
+                        context.Result = new OkObjectResult(new QueryResult<BaseItemDto>
+                        {
+                            Items = [_dtoService.GetBaseItemDto(resumeEpisode, new DtoOptions(true), user)],
+                            TotalRecordCount = 1
+                        });
+                        return;
+                    }
                 }
             }
 
@@ -711,7 +723,11 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
 
         try
         {
-            var resolved = await _playbackResolver!.ResolveAsync(seriesItem, context.HttpContext.RequestAborted);
+            var resolved = await _playbackResolver!.ResolveAsync(
+                seriesItem,
+                context.HttpContext.RequestAborted,
+                knownExisting: existing,
+                existingChecked: true);
             if (resolved == null)
             {
                 context.Result = new ObjectResult(new { Error = "The title is waiting for the Jellyfin library scan. Retry shortly." }) { StatusCode = 409 };

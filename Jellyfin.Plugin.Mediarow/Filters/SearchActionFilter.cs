@@ -62,6 +62,13 @@ public class SearchActionFilter : IAsyncActionFilter, IOrderedFilter
             return;
         }
 
+        // Virtual catalog items have no personal library state (favorite, played, resumable).
+        if (HasPersonalOnlyFilter(context.ActionArguments))
+        {
+            await next();
+            return;
+        }
+
         // Resolve the target user (honoring userId for administrators) before starting upstream catalog requests
         // or expanding local query pagination.
         Guid requestedUserId = context.ActionArguments.TryGetValue("userId", out var userIdObj) && userIdObj is Guid parsedUserId
@@ -144,7 +151,9 @@ public class SearchActionFilter : IAsyncActionFilter, IOrderedFilter
         var filteredDynamicResults = new List<BaseItemDto>();
         try
         {
-            var unseen = CatalogDuplicateFilter.ExcludeKnown(dynamicResults, originalResults.Items);
+            var unseen = ApplyQueryFilters(
+                CatalogDuplicateFilter.ExcludeKnown(dynamicResults, originalResults.Items),
+                context.ActionArguments);
             // Re-check target session after awaiting catalog search; project per-user copies so resume data
             // never lands on (or leaks from) shared cached catalog DTOs.
             UserAccessResult currentAccess = _guard.Resolve(context.HttpContext.User, session.UserId);
@@ -187,6 +196,50 @@ public class SearchActionFilter : IAsyncActionFilter, IOrderedFilter
             StartIndex = startIndex,
             TotalRecordCount = totalCount
         });
+    }
+
+    private static bool HasPersonalOnlyFilter(IDictionary<string, object?> arguments)
+    {
+        if ((arguments.TryGetValue("isFavorite", out var favObj) && favObj is true) ||
+            (arguments.TryGetValue("isPlayed", out var playedObj) && playedObj is true))
+        {
+            return true;
+        }
+
+        if (arguments.TryGetValue("filters", out var filtersObj) && filtersObj is IEnumerable<ItemFilter> filters)
+        {
+            foreach (var filter in filters)
+            {
+                if (filter is ItemFilter.IsFavorite or ItemFilter.IsFavoriteOrLikes or ItemFilter.Likes
+                    or ItemFilter.IsPlayed or ItemFilter.IsResumable)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<BaseItemDto> ApplyQueryFilters(
+        IEnumerable<BaseItemDto> items,
+        IDictionary<string, object?> arguments)
+    {
+        int[] years = arguments.TryGetValue("years", out var yearsObj) && yearsObj is IEnumerable<int> parsedYears
+            ? parsedYears.ToArray()
+            : Array.Empty<int>();
+        string[] genres = arguments.TryGetValue("genres", out var genresObj) && genresObj is IEnumerable<string> parsedGenres
+            ? parsedGenres.Where(genre => !string.IsNullOrWhiteSpace(genre)).ToArray()
+            : Array.Empty<string>();
+
+        if (years.Length == 0 && genres.Length == 0)
+        {
+            return items;
+        }
+
+        return items.Where(item =>
+            (years.Length == 0 || (item.ProductionYear.HasValue && years.Contains(item.ProductionYear.Value))) &&
+            (genres.Length == 0 || (item.Genres ?? Array.Empty<string>()).Any(genre => genres.Contains(genre, StringComparer.OrdinalIgnoreCase))));
     }
 
     private static void ObserveInBackground(Task task)

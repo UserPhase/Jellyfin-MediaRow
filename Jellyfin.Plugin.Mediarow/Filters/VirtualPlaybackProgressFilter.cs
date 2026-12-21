@@ -7,6 +7,7 @@ using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Infrastructure;
@@ -54,12 +55,14 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
         }
 
         ControllerActionDescriptor? descriptor = context.ActionDescriptor as ControllerActionDescriptor;
+        var isPlaybackStart = descriptor?.ControllerName == "Playstate" &&
+            descriptor.ActionName is "ReportPlaybackStart" or "OnPlaybackStart";
         var isPlaybackReport = descriptor?.ControllerName == "Playstate" &&
             descriptor.ActionName is "ReportPlaybackProgress" or "ReportPlaybackStopped" or "OnPlaybackProgress" or "OnPlaybackStopped";
         var resetsResume = descriptor?.ControllerName == "Playstate" && descriptor.ActionName is
             "MarkPlayedItem" or "MarkPlayedItemLegacy" or "MarkUnplayedItem" or "MarkUnplayedItemLegacy";
         var updatesUserData = descriptor?.ControllerName == "Items" && descriptor.ActionName is "UpdateItemUserData" or "UpdateItemUserDataLegacy";
-        if (!isPlaybackReport && !resetsResume && !updatesUserData)
+        if (!isPlaybackStart && !isPlaybackReport && !resetsResume && !updatesUserData)
         {
             await next();
             return;
@@ -84,6 +87,22 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
         }
         else if (requested != Guid.Empty && requested != userId) return;
 
+        if (isPlaybackStart)
+        {
+            if (_resumeTracker.HasActiveDismissals(userId))
+            {
+                Guid startItemId = context.ActionArguments.Values.OfType<PlaybackProgressInfo>().FirstOrDefault()?.ItemId
+                    ?? (context.ActionArguments.TryGetValue("itemId", out var startArg) && startArg is Guid parsedStartId ? parsedStartId : Guid.Empty);
+                if (startItemId != Guid.Empty)
+                {
+                    var startedNative = _library?.GetItemById(startItemId);
+                    var startedIdentity = startedNative == null ? _itemCache.GetItem(startItemId) : BuildNativeIdentity(startedNative, _library);
+                    _resumeTracker.ClearDismissal(userId, startItemId, startedIdentity);
+                }
+            }
+            return;
+        }
+
         if (resetsResume || updatesUserData)
         {
             if (context.ActionArguments.TryGetValue("itemId", out var value) && value is Guid id &&
@@ -92,6 +111,7 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
             return;
         }
 
+        bool isStop = false;
         Guid itemId;
         long? positionTicks;
         if (context.ActionArguments.Values.OfType<PlaybackProgressInfo>().FirstOrDefault() is { } progress)
@@ -101,6 +121,7 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
         }
         else if (context.ActionArguments.Values.OfType<PlaybackStopInfo>().FirstOrDefault() is { } stop)
         {
+            isStop = true;
             itemId = stop.ItemId;
             positionTicks = stop.PositionTicks;
         }
@@ -116,12 +137,42 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
         }
 
         var cached = _itemCache.GetItem(itemId);
+        var isDynamicCached = cached != null && SearchResultFactory.IsDynamicItem(cached);
+        bool hasActiveDismissals = _resumeTracker.HasActiveDismissals(userId);
+        if (!isDynamicCached && !_resumeTracker.HasTrackedItems(userId) && !hasActiveDismissals)
+        {
+            return;
+        }
+
         var tracked = _resumeTracker.GetTrackedItem(userId, itemId);
-        var item = cached != null && SearchResultFactory.IsDynamicItem(cached) ? cached : tracked;
+        var item = isDynamicCached ? cached : tracked;
         var native = _library?.GetItemById(itemId);
-        var identity = native == null ? item : NativeIdentity(native);
+        var identity = native == null ? item : BuildNativeIdentity(native, _library);
         var matchingIds = identity == null ? Array.Empty<Guid>() : _resumeTracker.GetMatchingItemIds(userId, identity).ToArray();
         item ??= matchingIds.Select(id => _resumeTracker.GetTrackedItem(userId, id)).FirstOrDefault(snapshot => snapshot != null);
+        if (hasActiveDismissals && _resumeTracker.IsRecentlyDismissed(userId, itemId, identity))
+        {
+            if (matchingIds.Length > 0 || _resumeTracker.GetResumeTicks(userId, itemId) > 0)
+            {
+                _resumeTracker.RemoveResumeItems(userId, matchingIds.Append(itemId));
+            }
+
+            if (native != null && _userData != null && _users?.GetUserById(userId) is { } dismissedUser &&
+                (_guard == null || (_guard.Resolve(context.HttpContext.User, userId) is { Succeeded: true, Context: { } dismissedSession } &&
+                    _guard.CanView(dismissedSession, identity!))))
+            {
+                var nativeState = _userData.GetUserData(dismissedUser, native);
+                if (nativeState is { PlaybackPositionTicks: > 0 })
+                {
+                    nativeState.PlaybackPositionTicks = 0;
+                    _userData.SaveUserData(dismissedUser, native, nativeState, UserDataSaveReason.UpdateUserData, context.HttpContext.RequestAborted);
+                }
+            }
+
+            _logger.LogDebug("[Mediarow] Suppressed trailing playback report for recently dismissed item {ItemId}, user {UserId}", itemId, userId);
+            return;
+        }
+
         // Native Jellyfin already owns other titles' history; do not duplicate every playback report.
         if (item == null && matchingIds.Length == 0 && _resumeTracker.GetResumeTicks(userId, itemId) <= 0) return;
         if (_guard != null && identity != null)
@@ -133,7 +184,7 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
         var state = native == null || user == null ? null : _userData?.GetUserData(user, native);
         long runtime = native?.RunTimeTicks ?? item?.RunTimeTicks ?? 0;
         double completion = Math.Clamp(_configuration?.Configuration.MaxResumePct ?? 90, 1, 100);
-        bool failed = context.ActionArguments.Values.OfType<PlaybackStopInfo>().FirstOrDefault()?.Failed == true;
+        bool failed = isStop && context.ActionArguments.Values.OfType<PlaybackStopInfo>().FirstOrDefault()?.Failed == true;
         if (failed) return;
         if (ticks == 0 || state is { Played: true, PlaybackPositionTicks: 0 } ||
             runtime > 0 && (ticks >= runtime || (decimal)ticks / runtime * 100 > (decimal)completion))
@@ -144,15 +195,15 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
         if (matchingIds.Length > 0)
         {
             // Retain the existing snapshot identity but keep its position current after import.
-            _resumeTracker.UpdateResumeItems(userId, matchingIds, ticks);
+            _resumeTracker.UpdateResumeItems(userId, matchingIds, ticks, flushImmediately: isStop);
         }
         else if (item != null)
         {
-            _resumeTracker.SaveResumeItem(userId, item, ticks);
+            _resumeTracker.SaveResumeItem(userId, item, ticks, flushImmediately: isStop);
         }
         else
         {
-            _resumeTracker.SaveResumeTicks(userId, itemId, ticks);
+            _resumeTracker.SaveResumeTicks(userId, itemId, ticks, flushImmediately: isStop);
         }
         _logger.LogDebug("[Mediarow] Saved virtual resume position for item {ItemId}, user {UserId}, ticks {Ticks}, Cached {Cached}",
             itemId, userId, ticks, _itemCache.HasItem(itemId));
@@ -161,12 +212,12 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
     private void ClearEquivalentItems(Guid userId, Guid itemId)
     {
         var native = _library?.GetItemById(itemId);
-        var identity = native == null ? _itemCache.GetItem(itemId) ?? _resumeTracker.GetTrackedItem(userId, itemId) : NativeIdentity(native);
+        var identity = native == null ? _itemCache.GetItem(itemId) ?? _resumeTracker.GetTrackedItem(userId, itemId) : BuildNativeIdentity(native, _library);
         var related = identity == null ? Array.Empty<Guid>() : _resumeTracker.GetMatchingItemIds(userId, identity).ToArray();
         _resumeTracker.RemoveResumeItems(userId, related.Append(itemId));
     }
 
-    private BaseItemDto NativeIdentity(BaseItem item)
+    internal static BaseItemDto BuildNativeIdentity(BaseItem item, ILibraryManager? library)
     {
         var identity = new BaseItemDto
         {
@@ -185,7 +236,7 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
             identity.SeriesId = episode.SeriesId;
             identity.ParentIndexNumber = episode.ParentIndexNumber;
             identity.IndexNumber = episode.IndexNumber;
-            if (episode.SeriesId != Guid.Empty && _library?.GetItemById(episode.SeriesId) is Series series)
+            if (episode.SeriesId != Guid.Empty && library?.GetItemById(episode.SeriesId) is Series series)
             {
                 foreach (string provider in new[] { "Imdb", "Tmdb", "Tvdb", "AniList" })
                     if (series.ProviderIds.TryGetValue(provider, out string? value) && !string.IsNullOrWhiteSpace(value))

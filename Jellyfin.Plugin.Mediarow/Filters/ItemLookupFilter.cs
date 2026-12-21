@@ -1,9 +1,12 @@
+using System.Security.Claims;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Mediarow.Models;
 using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Providers;
 using Jellyfin.Plugin.Mediarow.Services;
 using MediaBrowser.Controller;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
@@ -146,8 +149,8 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         UserSessionContext session = access.Context!;
         Guid? userId = session.UserId;
 
-        // Check if this is a dynamic item in our cache
-        var cachedItem = _itemCache.GetItem(itemId);
+        // Check if this is a dynamic item in our cache (or user-scoped resume snapshot after cache expiry/restart)
+        var cachedItem = TryGetDynamicItemForUser(session.UserId, itemId, out var fromResumeSnapshot);
         if (cachedItem != null && SearchResultFactory.IsDynamicItem(cachedItem) && !_guard.CanView(session, cachedItem))
         {
             context.Result = new NotFoundResult();
@@ -158,38 +161,40 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
 
         var playbackConfig = MediarowPlugin.Instance?.Configuration;
         if (playbackConfig?.StreamProvider == StreamProvider.AIOStreams &&
-            cachedItem?.Type is BaseItemKind.Movie or BaseItemKind.Series &&
+            cachedItem != null &&
+            SearchResultFactory.IsDynamicItem(cachedItem) &&
+            cachedItem.Type is BaseItemKind.Movie or BaseItemKind.Series or BaseItemKind.Episode &&
             playbackConfig.EnablePersistence)
         {
             try
             {
-                if (cachedItem.Type == BaseItemKind.Movie)
-                {
-                    _nativeAioProvider.PrefetchMovieStreams(cachedItem.ProviderIds?.GetValueOrDefault("Imdb"));
-                }
-
-                var resolved = await _playbackResolver.ResolveAsync(cachedItem, context.HttpContext.RequestAborted);
-                if (resolved == null)
-                {
-                    context.Result = new ObjectResult(new { Error = "The title is waiting for the Jellyfin library scan. Retry shortly." }) { StatusCode = 409 };
-                    return;
-                }
-
-                var current = _guard.Resolve(context.HttpContext.User, session.UserId);
-                var currentUser = _userManager?.GetUserById(session.UserId);
-                if (!current.Succeeded ||
-                    !_guard.CanView(current.Context!, new BaseItemDto { Id = resolved.Id, Type = cachedItem.Type }) ||
-                    (_userManager != null && (currentUser == null || !resolved.IsVisibleStandalone(currentUser))))
+                var resolution = await ResolveVirtualItemForAioStreamsAsync(
+                    cachedItem,
+                    session,
+                    context.HttpContext.User,
+                    fromResumeSnapshot,
+                    context.HttpContext.RequestAborted);
+                if (resolution.Denied)
                 {
                     context.Result = new NotFoundResult();
                     return;
                 }
 
-                itemId = resolved.Id;
+                if (resolution.Item == null)
+                {
+                    context.Result = new ObjectResult(new { Error = resolution.NotReadyError ?? "The title is waiting for the Jellyfin library scan. Retry shortly." }) { StatusCode = 409 };
+                    return;
+                }
+
+                itemId = resolution.Item.Id;
                 context.ActionArguments["itemId"] = itemId;
                 cachedItem = null;
             }
-            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or HttpRequestException)
+            catch (OperationCanceledException) when (context.HttpContext.RequestAborted.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException or HttpRequestException)
             {
                 _logger.LogWarning("[Mediarow] Cannot prepare details for item {Id} ({ErrorType})", itemId, ex.GetType().Name);
                 context.Result = new ObjectResult(new { Error = "The title could not be prepared. Check persistence, library folders, and metadata settings." }) { StatusCode = 502 };
@@ -330,9 +335,11 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                         {
                             try
                             {
-                                dto.MediaSources = _nativeAioProvider.GetDetailSources(libraryItem);
+                                dto.MediaSources = libraryItem is Movie
+                                    ? await _nativeAioProvider.GetDetailSourcesAsync(libraryItem, context.HttpContext.RequestAborted)
+                                    : _nativeAioProvider.GetDetailSources(libraryItem);
                             }
-                            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+                            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
                             {
                                 dto.MediaSources = null;
                                 _logger.LogDebug("[Mediarow] Stream choices unavailable for {ItemId} ({ErrorType})", itemId, ex.GetType().Name);
@@ -425,37 +432,40 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                                     config?.StreamProvider == StreamProvider.Embedarr;
         var shouldTriggerPersistence = config?.EnablePersistence == true;
 
-        if (cachedItem.Type == BaseItemKind.Movie)
+        if (!fromResumeSnapshot)
         {
-            cachedItem = await _searchResultFactory.EnrichMovieDtoAsync(cachedItem, context.HttpContext.RequestAborted);
-            // Trigger Embedarr in background (fire-and-forget) to add to library - if enabled and using Embedarr provider
-            if (shouldTriggerEmbedarr)
+            if (cachedItem.Type == BaseItemKind.Movie)
             {
-                _ = TriggerEmbedarrAsync(cachedItem);
+                cachedItem = await _searchResultFactory.EnrichMovieDtoAsync(cachedItem, context.HttpContext.RequestAborted);
+                // Trigger Embedarr in background (fire-and-forget) to add to library - if enabled and using Embedarr provider
+                if (shouldTriggerEmbedarr)
+                {
+                    _ = TriggerEmbedarrAsync(cachedItem);
+                }
+                // Trigger persistence in background (fire-and-forget) to create .strm files - if enabled
+                if (shouldTriggerPersistence)
+                {
+                    _ = TriggerPersistenceAsync(cachedItem);
+                }
             }
-            // Trigger persistence in background (fire-and-forget) to create .strm files - if enabled
-            if (shouldTriggerPersistence)
+            else if (cachedItem.Type == BaseItemKind.Series)
             {
-                _ = TriggerPersistenceAsync(cachedItem);
-            }
-        }
-        else if (cachedItem.Type == BaseItemKind.Series)
-        {
-            cachedItem = await _searchResultFactory.EnrichSeriesDtoAsync(cachedItem, context.HttpContext.RequestAborted);
-            // Trigger Embedarr in background (fire-and-forget) to add to library - if enabled and using Embedarr provider
-            if (shouldTriggerEmbedarr)
-            {
-                _ = TriggerEmbedarrAsync(cachedItem);
-            }
-            // Trigger persistence in background (fire-and-forget) to create .strm files - if enabled
-            if (shouldTriggerPersistence)
-            {
-                _ = TriggerPersistenceAsync(cachedItem);
-            }
-            // Check for new episodes in already-persisted series (fire-and-forget)
-            if (config?.CheckForUpdatesOnView == true && config?.EnablePersistence == true)
-            {
-                _ = TriggerSeriesUpdateAsync(cachedItem);
+                cachedItem = await _searchResultFactory.EnrichSeriesDtoAsync(cachedItem, context.HttpContext.RequestAborted);
+                // Trigger Embedarr in background (fire-and-forget) to add to library - if enabled and using Embedarr provider
+                if (shouldTriggerEmbedarr)
+                {
+                    _ = TriggerEmbedarrAsync(cachedItem);
+                }
+                // Trigger persistence in background (fire-and-forget) to create .strm files - if enabled
+                if (shouldTriggerPersistence)
+                {
+                    _ = TriggerPersistenceAsync(cachedItem);
+                }
+                // Check for new episodes in already-persisted series (fire-and-forget)
+                if (config?.CheckForUpdatesOnView == true && config?.EnablePersistence == true)
+                {
+                    _ = TriggerSeriesUpdateAsync(cachedItem);
+                }
             }
         }
 
@@ -502,7 +512,7 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
             }
             else
             {
-                cachedItem.UserData = _virtualResumeTracker.GetUserData(userId.Value, itemId);
+                cachedItem.UserData = _virtualResumeTracker?.GetUserData(userId.Value, itemId);
             }
         }
 
@@ -534,22 +544,6 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
             return false;
         }
 
-        bool hasVirtual = false;
-        foreach (var id in requestedIds)
-        {
-            var candidate = _itemCache.GetItem(id);
-            if (candidate != null && SearchResultFactory.IsDynamicItem(candidate))
-            {
-                hasVirtual = true;
-                break;
-            }
-        }
-
-        if (!hasVirtual)
-        {
-            return false;
-        }
-
         Guid requestedUserId = context.ActionArguments.TryGetValue("userId", out var userIdObj) && userIdObj is Guid extractedUserId
             ? extractedUserId
             : Guid.Empty;
@@ -560,26 +554,46 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         }
 
         UserSessionContext session = access.Context!;
+
+        var resolvedCandidates = new Dictionary<Guid, (BaseItemDto Item, bool FromResumeSnapshot)>();
+        foreach (var id in requestedIds)
+        {
+            if (resolvedCandidates.ContainsKey(id))
+            {
+                continue;
+            }
+
+            var candidate = TryGetDynamicItemForUser(session.UserId, id, out var fromResumeSnapshot);
+            if (candidate != null && SearchResultFactory.IsDynamicItem(candidate))
+            {
+                resolvedCandidates[id] = (candidate, fromResumeSnapshot);
+            }
+        }
+
+        if (resolvedCandidates.Count == 0)
+        {
+            return false;
+        }
+
         var config = MediarowPlugin.Instance?.Configuration;
         if (config?.StreamProvider == StreamProvider.AIOStreams && config.EnablePersistence)
         {
             var resolvedIds = new List<Guid>(requestedIds.Length);
-            var user = _userManager.GetUserById(session.UserId);
             foreach (var id in requestedIds)
             {
-                var cached = _itemCache.GetItem(id);
-                if (cached == null || !SearchResultFactory.IsDynamicItem(cached))
+                if (!resolvedCandidates.TryGetValue(id, out var entry))
                 {
                     resolvedIds.Add(id);
                     continue;
                 }
 
+                var (cached, fromResumeSnapshot) = entry;
                 if (!_guard.CanView(session, cached))
                 {
                     continue;
                 }
 
-                if (cached.Type is not (BaseItemKind.Movie or BaseItemKind.Series))
+                if (cached.Type is not (BaseItemKind.Movie or BaseItemKind.Series or BaseItemKind.Episode))
                 {
                     resolvedIds.Add(id);
                     continue;
@@ -587,27 +601,24 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
 
                 try
                 {
-                    if (cached.Type == BaseItemKind.Movie)
-                    {
-                        _nativeAioProvider.PrefetchMovieStreams(cached.ProviderIds?.GetValueOrDefault("Imdb"));
-                    }
-
-                    var resolved = await _playbackResolver.ResolveAsync(cached, context.HttpContext.RequestAborted);
-                    if (resolved == null)
-                    {
-                        context.Result = new ObjectResult(new { Error = "The title is waiting for the Jellyfin library scan. Retry shortly." }) { StatusCode = 409 };
-                        return true;
-                    }
-
-                    var current = _guard.Resolve(context.HttpContext.User, session.UserId);
-                    if (!current.Succeeded ||
-                        !_guard.CanView(current.Context!, new BaseItemDto { Id = resolved.Id, Type = cached.Type }) ||
-                        (_userManager != null && (user == null || !resolved.IsVisibleStandalone(user))))
+                    var resolution = await ResolveVirtualItemForAioStreamsAsync(
+                        cached,
+                        session,
+                        context.HttpContext.User,
+                        fromResumeSnapshot,
+                        context.HttpContext.RequestAborted);
+                    if (resolution.Denied)
                     {
                         continue;
                     }
 
-                    resolvedIds.Add(resolved.Id);
+                    if (resolution.Item == null)
+                    {
+                        context.Result = new ObjectResult(new { Error = resolution.NotReadyError ?? "The title is waiting for the Jellyfin library scan. Retry shortly." }) { StatusCode = 409 };
+                        return true;
+                    }
+
+                    resolvedIds.Add(resolution.Item.Id);
                 }
                 catch (OperationCanceledException) when (context.HttpContext.RequestAborted.IsCancellationRequested)
                 {
@@ -661,13 +672,13 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         var virtualItems = new List<BaseItemDto>();
         foreach (var id in requestedIds)
         {
-            var cached = _itemCache.GetItem(id);
-            if (cached == null || !SearchResultFactory.IsDynamicItem(cached))
+            if (!resolvedCandidates.TryGetValue(id, out var entry))
             {
                 nativeIds.Add(id);
                 continue;
             }
 
+            var cached = entry.Item;
             if (!_guard.CanView(session, cached))
             {
                 continue;
@@ -700,6 +711,182 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         }
 
         return true;
+    }
+
+    private readonly record struct VirtualResolutionResult(BaseItem? Item, bool Denied, string? NotReadyError);
+
+    private BaseItemDto? TryGetDynamicItemForUser(Guid userId, Guid itemId, out bool fromResumeSnapshot)
+    {
+        var cached = _itemCache.GetItem(itemId);
+        if (cached != null)
+        {
+            fromResumeSnapshot = false;
+            return cached;
+        }
+
+        var tracked = _virtualResumeTracker?.GetTrackedItem(userId, itemId);
+        if (tracked != null && SearchResultFactory.IsDynamicItem(tracked) && _libraryManager.GetItemById(itemId) == null)
+        {
+            fromResumeSnapshot = true;
+            return tracked;
+        }
+
+        fromResumeSnapshot = false;
+        return null;
+    }
+
+    private async Task<VirtualResolutionResult> ResolveVirtualItemForAioStreamsAsync(
+        BaseItemDto cachedItem,
+        UserSessionContext session,
+        ClaimsPrincipal userPrincipal,
+        bool fromResumeSnapshot,
+        CancellationToken cancellationToken)
+    {
+        if (cachedItem.Type == BaseItemKind.Episode)
+        {
+            if (cachedItem.ParentIndexNumber is not int seasonNumber || cachedItem.IndexNumber is not int episodeNumber)
+            {
+                return new VirtualResolutionResult(null, Denied: false, "This virtual episode must be prepared from its series before playback.");
+            }
+
+            BaseItem? resolvedSeries;
+            if (cachedItem.SeriesId is Guid directSeriesId && directSeriesId != Guid.Empty &&
+                _libraryManager.GetItemById(directSeriesId) is Series directSeries)
+            {
+                resolvedSeries = directSeries;
+            }
+            else
+            {
+                var parentSeries = ResolveVirtualParentSeries(cachedItem, session.UserId);
+                if (parentSeries == null)
+                {
+                    return new VirtualResolutionResult(null, Denied: false, "This virtual episode must be prepared from its series before playback.");
+                }
+
+                if (!_guard.CanView(session, parentSeries))
+                {
+                    return new VirtualResolutionResult(null, Denied: true, null);
+                }
+
+                if (_playbackResolver == null)
+                {
+                    return new VirtualResolutionResult(null, Denied: false, "This virtual episode must be prepared from its series before playback.");
+                }
+
+                resolvedSeries = await _playbackResolver.ResolveAsync(parentSeries, cancellationToken);
+                if (resolvedSeries == null)
+                {
+                    return new VirtualResolutionResult(null, Denied: false, "The title is waiting for the Jellyfin library scan. Retry shortly.");
+                }
+            }
+
+            var seriesCheck = VerifyResolvedItemVisibility(resolvedSeries, BaseItemKind.Series, session, userPrincipal);
+            if (seriesCheck.Denied)
+            {
+                return seriesCheck;
+            }
+
+            var resolvedEpisode = _libraryManager.GetItemsResult(new InternalItemsQuery
+                {
+                    ParentId = resolvedSeries.Id,
+                    Recursive = true,
+                    IncludeItemTypes = [BaseItemKind.Episode]
+                }).Items
+                .OfType<Episode>()
+                .FirstOrDefault(episode => !episode.IsMissingEpisode &&
+                    episode.ParentIndexNumber == seasonNumber &&
+                    episode.IndexNumber == episodeNumber);
+
+            if (resolvedEpisode == null)
+            {
+                return new VirtualResolutionResult(null, Denied: false, "The title is waiting for the Jellyfin library scan. Retry shortly.");
+            }
+
+            return VerifyResolvedItemVisibility(resolvedEpisode, BaseItemKind.Episode, session, userPrincipal);
+        }
+
+        if (_playbackResolver == null)
+        {
+            return new VirtualResolutionResult(null, Denied: false, "The title is waiting for the Jellyfin library scan. Retry shortly.");
+        }
+
+        if (cachedItem.Type == BaseItemKind.Movie)
+        {
+            _nativeAioProvider.PrefetchMovieStreams(cachedItem.ProviderIds?.GetValueOrDefault("Imdb"));
+        }
+
+        var resolveInput = fromResumeSnapshot ? VirtualItemProjection.WithoutUserData(cachedItem) : cachedItem;
+        var resolved = await _playbackResolver.ResolveAsync(
+            resolveInput,
+            cancellationToken,
+            alreadyEnriched: fromResumeSnapshot && cachedItem.Type == BaseItemKind.Movie);
+        if (resolved == null)
+        {
+            return new VirtualResolutionResult(null, Denied: false, "The title is waiting for the Jellyfin library scan. Retry shortly.");
+        }
+
+        return VerifyResolvedItemVisibility(resolved, cachedItem.Type, session, userPrincipal);
+    }
+
+    private VirtualResolutionResult VerifyResolvedItemVisibility(
+        BaseItem resolved,
+        BaseItemKind itemType,
+        UserSessionContext session,
+        ClaimsPrincipal userPrincipal)
+    {
+        var current = _guard.Resolve(userPrincipal, session.UserId);
+        var currentUser = _userManager?.GetUserById(session.UserId);
+        if (!current.Succeeded ||
+            !_guard.CanView(current.Context!, new BaseItemDto { Id = resolved.Id, Type = itemType }) ||
+            (_userManager != null && (currentUser == null || !resolved.IsVisibleStandalone(currentUser))))
+        {
+            return new VirtualResolutionResult(null, Denied: true, null);
+        }
+
+        return new VirtualResolutionResult(resolved, Denied: false, null);
+    }
+
+    private BaseItemDto? ResolveVirtualParentSeries(BaseItemDto episode, Guid userId)
+    {
+        if (episode.SeriesId is Guid seriesId && seriesId != Guid.Empty)
+        {
+            if (_itemCache.GetItem(seriesId) is { Type: BaseItemKind.Series } cached)
+            {
+                return VirtualItemProjection.WithoutUserData(cached);
+            }
+
+            if (_virtualResumeTracker?.GetTrackedItem(userId, seriesId) is { Type: BaseItemKind.Series } tracked &&
+                SearchResultFactory.IsDynamicItem(tracked))
+            {
+                return VirtualItemProjection.WithoutUserData(tracked);
+            }
+        }
+
+        var providerIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var provider in new[] { "Imdb", "Tvdb", "Tmdb", "AniList" })
+        {
+            if (episode.ProviderIds?.GetValueOrDefault("Series" + provider) is { Length: > 0 } id)
+            {
+                providerIds[provider] = id;
+            }
+        }
+
+        if (providerIds.Count == 0)
+        {
+            return null;
+        }
+
+        return new BaseItemDto
+        {
+            Id = episode.SeriesId is Guid sid && sid != Guid.Empty ? sid : Guid.NewGuid(),
+            Type = BaseItemKind.Series,
+            Name = episode.SeriesName,
+            OfficialRating = episode.OfficialRating,
+            CustomRating = episode.CustomRating,
+            Tags = episode.Tags?.ToArray(),
+            Genres = episode.Genres?.ToArray(),
+            ProviderIds = providerIds
+        };
     }
 
     /// <summary>

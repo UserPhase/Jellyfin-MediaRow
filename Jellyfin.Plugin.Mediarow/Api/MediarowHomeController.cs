@@ -1,8 +1,16 @@
+using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.Mediarow.Configuration;
+using Jellyfin.Plugin.Mediarow.Filters;
 using Jellyfin.Plugin.Mediarow.HomeScreen;
 using Jellyfin.Plugin.Mediarow.Models;
 using Jellyfin.Plugin.Mediarow.Services;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -25,6 +33,10 @@ public sealed class MediarowHomeController : ControllerBase
     private readonly DynamicItemCache _itemCache;
     private readonly VirtualResumeTracker _resumeTracker;
     private readonly CatalogDiscoveryService _discovery;
+    private readonly ILibraryManager? _libraryManager;
+    private readonly IUserManager? _userManager;
+    private readonly IUserDataManager? _userDataManager;
+    private readonly PersistenceService? _persistenceService;
 
     public MediarowHomeController(
         HomeSectionManager manager,
@@ -34,7 +46,11 @@ public sealed class MediarowHomeController : ControllerBase
         UserPermissionGuard guard,
         DynamicItemCache itemCache,
         VirtualResumeTracker resumeTracker,
-        CatalogDiscoveryService discovery)
+        CatalogDiscoveryService discovery,
+        ILibraryManager? libraryManager = null,
+        IUserManager? userManager = null,
+        IUserDataManager? userDataManager = null,
+        PersistenceService? persistenceService = null)
     {
         _manager = manager;
         _preferenceStore = preferenceStore;
@@ -44,6 +60,10 @@ public sealed class MediarowHomeController : ControllerBase
         _itemCache = itemCache;
         _resumeTracker = resumeTracker;
         _discovery = discovery;
+        _libraryManager = libraryManager;
+        _userManager = userManager;
+        _userDataManager = userDataManager;
+        _persistenceService = persistenceService;
     }
 
     [AllowAnonymous]
@@ -101,10 +121,11 @@ public sealed class MediarowHomeController : ControllerBase
                 AdditionalData = section.AdditionalData
             })
             .ToArray();
+        PluginConfiguration config = MediarowPlugin.Instance?.Configuration ?? new PluginConfiguration();
         return new HomeSectionsResult(sections)
         {
-            ContentCategories = HomeRowContentFilter.GetCategories(
-                MediarowPlugin.Instance?.Configuration ?? new PluginConfiguration())
+            HomeRowsEnabled = config.EnableHomeRows,
+            ContentCategories = HomeRowContentFilter.GetCategories(config)
         };
     }
 
@@ -144,6 +165,10 @@ public sealed class MediarowHomeController : ControllerBase
         IReadOnlyDictionary<Guid, long> resumeTicks = _resumeTracker.GetResumeTicksForUser(session.UserId);
         HomeItemContext itemContext = id.Equals("Mediarow_ContinueWatching", StringComparison.OrdinalIgnoreCase)
             ? HomeItemContext.ContinueWatching : HomeItemContext.DiscoveryRow;
+        if (itemContext == HomeItemContext.ContinueWatching && Response != null)
+        {
+            Response.Headers.CacheControl = "no-store";
+        }
         BaseItemDto[] items = _preferences.FilterItems(session.UserId, _guard.FilterVisible(session, result.Items ?? Array.Empty<BaseItemDto>()), itemContext)
             .Select(item => ProjectForUser(item, resumeTicks))
             .ToArray();
@@ -221,6 +246,253 @@ public sealed class MediarowHomeController : ControllerBase
     public async Task<ActionResult<CatalogOptions>> GetAvailableCatalogs(CancellationToken cancellationToken = default)
     {
         return await _discovery.GetAvailableCatalogsAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Removes an item from the resolved user's Continue Watching state across both Mediarow's virtual
+    /// resume tracker and Jellyfin's native UserData (without altering Played/favorite state).
+    /// </summary>
+    [HttpDelete("ContinueWatching/{itemId:guid}")]
+    public IActionResult RemoveFromContinueWatching(
+        [FromRoute] Guid itemId,
+        [FromQuery] Guid userId = default,
+        CancellationToken cancellationToken = default)
+    {
+        if (itemId == Guid.Empty)
+        {
+            return BadRequest(new { Error = "Item id is required." });
+        }
+
+        UserAccessResult access = _guard.Resolve(User, userId);
+        if (!access.Succeeded)
+        {
+            return Deny(access.Failure);
+        }
+
+        UserSessionContext session = access.Context!;
+        Guid targetUserId = session.UserId;
+        User? targetUser = _userManager?.GetUserById(targetUserId);
+
+        BaseItem? directNative = _libraryManager?.GetItemById(itemId);
+        bool directNativeVisible = directNative != null && CanViewNative(session, directNative);
+        BaseItemDto? tracked = _resumeTracker.GetTrackedItem(targetUserId, itemId);
+        BaseItemDto? cached = _itemCache.GetItem(itemId);
+        bool cachedVisible = cached != null && _guard.CanView(session, cached);
+
+        BaseItemDto? identity = directNativeVisible
+            ? VirtualPlaybackProgressFilter.BuildNativeIdentity(directNative!, _libraryManager)
+            : tracked ?? (cachedVisible ? cached : null);
+
+        var relatedIds = new HashSet<Guid> { itemId };
+        var nativeTargets = new List<BaseItem>();
+        if (directNativeVisible)
+        {
+            nativeTargets.Add(directNative!);
+        }
+        else if (directNative == null && identity != null)
+        {
+            foreach (BaseItem matched in FindMatchingNativeItems(identity))
+            {
+                if (CanViewNative(session, matched))
+                {
+                    nativeTargets.Add(matched);
+                }
+            }
+        }
+
+        foreach (BaseItem nativeItem in nativeTargets)
+        {
+            relatedIds.Add(nativeItem.Id);
+            BaseItemDto nativeIdentity = VirtualPlaybackProgressFilter.BuildNativeIdentity(nativeItem, _libraryManager);
+            identity ??= nativeIdentity;
+            foreach (Guid matchedVirtualId in _resumeTracker.GetMatchingItemIds(targetUserId, nativeIdentity))
+            {
+                relatedIds.Add(matchedVirtualId);
+            }
+
+            ClearNativeResumePosition(targetUser, nativeItem, cancellationToken);
+
+            if (nativeItem is Series nativeSeries && _libraryManager != null)
+            {
+                foreach (Episode episode in _libraryManager.GetItemList(new InternalItemsQuery
+                {
+                    ParentId = nativeSeries.Id,
+                    Recursive = true,
+                    IncludeItemTypes = [BaseItemKind.Episode]
+                }).OfType<Episode>())
+                {
+                    if (episode.IsMissingEpisode || !CanViewNative(session, episode))
+                    {
+                        continue;
+                    }
+
+                    UserItemData? episodeData = targetUser != null && _userDataManager != null
+                        ? _userDataManager.GetUserData(targetUser, episode)
+                        : null;
+                    if (episodeData is { PlaybackPositionTicks: > 0 })
+                    {
+                        episodeData.PlaybackPositionTicks = 0;
+                        _userDataManager!.SaveUserData(targetUser!, episode, episodeData, UserDataSaveReason.UpdateUserData, cancellationToken);
+                        relatedIds.Add(episode.Id);
+                        BaseItemDto episodeIdentity = VirtualPlaybackProgressFilter.BuildNativeIdentity(episode, _libraryManager);
+                        foreach (Guid matchedEpisodeId in _resumeTracker.GetMatchingItemIds(targetUserId, episodeIdentity))
+                        {
+                            relatedIds.Add(matchedEpisodeId);
+                        }
+                    }
+                }
+            }
+        }
+
+        _resumeTracker.DismissResumeItems(targetUserId, itemId, identity, relatedIds);
+        return NoContent();
+    }
+
+    private void ClearNativeResumePosition(User? user, BaseItem nativeItem, CancellationToken cancellationToken)
+    {
+        if (user == null || _userDataManager == null)
+        {
+            return;
+        }
+
+        UserItemData? userData = _userDataManager.GetUserData(user, nativeItem);
+        if (userData is { PlaybackPositionTicks: > 0 })
+        {
+            userData.PlaybackPositionTicks = 0;
+            _userDataManager.SaveUserData(user, nativeItem, userData, UserDataSaveReason.UpdateUserData, cancellationToken);
+        }
+    }
+
+    private IEnumerable<BaseItem> FindMatchingNativeItems(BaseItemDto identity)
+    {
+        if (_libraryManager == null)
+        {
+            yield break;
+        }
+
+        if (identity.Type is BaseItemKind.Movie or BaseItemKind.Series)
+        {
+            BaseItem? found = FindLibraryItemByIdentity(identity);
+            if (found != null)
+            {
+                yield return found;
+            }
+            yield break;
+        }
+
+        if (identity.Type == BaseItemKind.Episode &&
+            identity.ParentIndexNumber is int seasonNumber &&
+            identity.IndexNumber is int episodeNumber)
+        {
+            Series? series = FindEpisodeSeries(identity);
+            if (series == null)
+            {
+                yield break;
+            }
+
+            foreach (Episode episode in _libraryManager.GetItemList(new InternalItemsQuery
+            {
+                ParentId = series.Id,
+                Recursive = true,
+                IncludeItemTypes = [BaseItemKind.Episode]
+            }).OfType<Episode>())
+            {
+                if (!episode.IsMissingEpisode &&
+                    episode.SeriesId == series.Id &&
+                    episode.ParentIndexNumber == seasonNumber &&
+                    episode.IndexNumber == episodeNumber)
+                {
+                    yield return episode;
+                }
+            }
+        }
+    }
+
+    private BaseItem? FindLibraryItemByIdentity(BaseItemDto item)
+    {
+        if (_persistenceService != null)
+        {
+            return _persistenceService.FindExistingLibraryItem(item);
+        }
+
+        if (_libraryManager == null || item.ProviderIds == null || item.ProviderIds.Count == 0)
+        {
+            return null;
+        }
+
+        var lookupIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string provider in new[] { "Imdb", "Tmdb", "Tvdb", "AniList" })
+        {
+            if (item.ProviderIds.TryGetValue(provider, out string? value) && !string.IsNullOrWhiteSpace(value))
+            {
+                lookupIds[provider] = value.Trim();
+            }
+        }
+
+        if (lookupIds.Count == 0)
+        {
+            return null;
+        }
+
+        return _libraryManager.GetItemsResult(new InternalItemsQuery
+        {
+            HasAnyProviderId = lookupIds,
+            Recursive = true,
+            IncludeItemTypes = [item.Type],
+            Limit = 1
+        }).Items.FirstOrDefault();
+    }
+
+    private Series? FindEpisodeSeries(BaseItemDto episode)
+    {
+        if (episode.SeriesId is Guid seriesId && seriesId != Guid.Empty)
+        {
+            if (_libraryManager?.GetItemById(seriesId) is Series native)
+            {
+                return native;
+            }
+
+            if (_itemCache.GetItem(seriesId) is { Type: BaseItemKind.Series } cachedSeries &&
+                FindLibraryItemByIdentity(cachedSeries) is Series matched)
+            {
+                return matched;
+            }
+        }
+
+        if (episode.ProviderIds == null || episode.ProviderIds.Count == 0)
+        {
+            return null;
+        }
+
+        var seriesProviders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string provider in new[] { "Imdb", "Tvdb", "Tmdb", "AniList" })
+        {
+            if (episode.ProviderIds.TryGetValue("Series" + provider, out string? value) && !string.IsNullOrWhiteSpace(value))
+            {
+                seriesProviders[provider] = value.Trim();
+            }
+        }
+
+        return seriesProviders.Count == 0
+            ? null
+            : FindLibraryItemByIdentity(new BaseItemDto { Type = BaseItemKind.Series, ProviderIds = seriesProviders }) as Series;
+    }
+
+    private bool CanViewNative(UserSessionContext session, BaseItem item)
+    {
+        User? user = _userManager?.GetUserById(session.UserId);
+        return _guard.CanView(session, new BaseItemDto
+        {
+            Id = item.Id,
+            Type = item switch
+            {
+                Movie => BaseItemKind.Movie,
+                Series => BaseItemKind.Series,
+                Season => BaseItemKind.Season,
+                Episode => BaseItemKind.Episode,
+                _ => item.GetBaseItemKind()
+            }
+        }) && (_userManager == null || (user != null && item.IsVisible(user, false) && item.IsVisibleStandalone(user)));
     }
 
     private BaseItemDto ProjectForUser(BaseItemDto item, IReadOnlyDictionary<Guid, long> resumeTicks)
@@ -317,6 +589,8 @@ public sealed class MediarowHomeController : ControllerBase
         public HomeSectionsResult(IReadOnlyList<HomeSectionInfo> items) : base(items)
         {
         }
+
+        public bool HomeRowsEnabled { get; init; } = true;
 
         public IReadOnlyList<string> ContentCategories { get; init; } = Array.Empty<string>();
     }

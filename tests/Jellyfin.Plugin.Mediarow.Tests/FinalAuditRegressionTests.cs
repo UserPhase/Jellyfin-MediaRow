@@ -152,6 +152,7 @@ public class FinalAuditRegressionTests
         using var f = new Fixture();
         f.Config.StreamProvider = StreamProvider.AIOStreams;
         f.Config.AIOStreamsUrl = "https://addon.test";
+        f.Config.AioStreamsDetailsLookupTimeoutMs = 150;
         f.Config.CheckForUpdatesOnView = false;
         var dto = f.Movie();
         var movie = new VisibleMovie { Id = dto.Id, Path = Path.Combine(f.Root, "title.strm"), ProviderIds = dto.ProviderIds! };

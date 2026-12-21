@@ -10,11 +10,32 @@ namespace Jellyfin.Plugin.Mediarow.Services;
 /// <summary>Owns per-user resume positions and snapshots in a single atomically replaced document.</summary>
 public sealed class VirtualResumeTracker
 {
+    private const int MaxDismissalsPerUser = 128;
+
     private readonly ILogger<VirtualResumeTracker> _logger;
     private readonly string _directory;
     private readonly object _lock = new();
+    private readonly object _ioLock = new();
     private readonly Dictionary<string, Dictionary<string, Entry>> _state;
+    private readonly Dictionary<string, List<DismissalEntry>> _dismissals = new(StringComparer.OrdinalIgnoreCase);
+    private long _stateVersion;
+    private long _flushedVersion;
+    private bool _flushScheduled;
     private string StoragePath => Path.Combine(_directory, "virtual-resume-state.json");
+
+    internal TimeSpan FlushDebounceDelay { get; init; } = TimeSpan.FromSeconds(15);
+
+    internal TimeSpan DismissalSuppressionWindow { get; init; } = TimeSpan.FromMinutes(2);
+
+    private readonly record struct PendingSnapshot(long Version, byte[] Payload);
+
+    private sealed class DismissalEntry
+    {
+        public Guid ItemId { get; init; }
+        public HashSet<Guid> RelatedIds { get; init; } = new();
+        public BaseItemDto? Identity { get; init; }
+        public DateTime ExpiresAtUtc { get; set; }
+    }
 
     private sealed class Entry
     {
@@ -30,38 +51,85 @@ public sealed class VirtualResumeTracker
         _state = Load();
     }
 
-    public void SaveResumeTicks(Guid userId, Guid itemId, long playbackPositionTicks)
+    public bool HasTrackedItems(Guid userId)
     {
-        if (userId == Guid.Empty || itemId == Guid.Empty) return;
+        if (userId == Guid.Empty) return false;
         lock (_lock)
         {
-            if (playbackPositionTicks <= 0) { RemoveCore(userId, itemId); return; }
-            var items = GetOrCreate(userId);
-            var key = itemId.ToString("N");
-            items.TryGetValue(key, out var existing);
-            var entry = new Entry { Item = existing?.Item, PositionTicks = playbackPositionTicks, LastPlayedDate = DateTime.UtcNow };
-            if (entry.Item != null) entry.Item = ForUser(entry.Item, UserData(itemId, entry));
-            items[key] = entry;
-            Save();
+            return _state.TryGetValue(userId.ToString("N"), out var items) && items.Count > 0;
         }
     }
 
-    public void SaveResumeItem(Guid userId, BaseItemDto item, long playbackPositionTicks)
+    public bool HasActiveDismissals(Guid userId)
     {
-        if (userId == Guid.Empty || item.Id == Guid.Empty) return;
+        if (userId == Guid.Empty) return false;
         lock (_lock)
         {
-            if (playbackPositionTicks <= 0) { RemoveCore(userId, item.Id); return; }
-            var entry = new Entry { PositionTicks = playbackPositionTicks, LastPlayedDate = DateTime.UtcNow };
-            entry.Item = ForUser(item, UserData(item.Id, entry));
-            GetOrCreate(userId)[item.Id.ToString("N")] = entry;
-            Save();
+            return PruneAndGetDismissalsLocked(userId, DateTime.UtcNow) is { Count: > 0 };
+        }
+    }
+
+    public void SaveResumeTicks(Guid userId, Guid itemId, long playbackPositionTicks, bool flushImmediately = true)
+    {
+        if (userId == Guid.Empty || itemId == Guid.Empty) return;
+        PendingSnapshot? pending;
+        lock (_lock)
+        {
+            if (playbackPositionTicks <= 0)
+            {
+                pending = RemoveCoreLocked(userId, itemId);
+            }
+            else
+            {
+                var items = GetOrCreate(userId);
+                var key = itemId.ToString("N");
+                items.TryGetValue(key, out var existing);
+                var entry = new Entry { Item = existing?.Item, PositionTicks = playbackPositionTicks, LastPlayedDate = DateTime.UtcNow };
+                if (entry.Item != null) entry.Item = WithUserData(entry.Item, UserData(itemId, entry));
+                items[key] = entry;
+                pending = PreparePersistenceLocked(flushImmediately);
+            }
+        }
+
+        if (pending is { } snapshot)
+        {
+            WriteSnapshot(snapshot.Version, snapshot.Payload);
+        }
+    }
+
+    public void SaveResumeItem(Guid userId, BaseItemDto item, long playbackPositionTicks, bool flushImmediately = true)
+    {
+        if (userId == Guid.Empty || item.Id == Guid.Empty) return;
+        PendingSnapshot? pending;
+        lock (_lock)
+        {
+            if (playbackPositionTicks <= 0)
+            {
+                pending = RemoveCoreLocked(userId, item.Id);
+            }
+            else
+            {
+                var entry = new Entry { PositionTicks = playbackPositionTicks, LastPlayedDate = DateTime.UtcNow };
+                entry.Item = ForUser(item, UserData(item.Id, entry));
+                GetOrCreate(userId)[item.Id.ToString("N")] = entry;
+                pending = PreparePersistenceLocked(flushImmediately);
+            }
+        }
+
+        if (pending is { } snapshot)
+        {
+            WriteSnapshot(snapshot.Version, snapshot.Payload);
         }
     }
 
     public void RemoveResumeItem(Guid userId, Guid itemId)
     {
-        lock (_lock) RemoveCore(userId, itemId);
+        PendingSnapshot? pending;
+        lock (_lock) pending = RemoveCoreLocked(userId, itemId);
+        if (pending is { } snapshot)
+        {
+            WriteSnapshot(snapshot.Version, snapshot.Payload);
+        }
     }
 
     /// <summary>Finds this account's copies of a title, including its former virtual identity.</summary>
@@ -70,14 +138,102 @@ public sealed class VirtualResumeTracker
         lock (_lock)
         {
             if (!_state.TryGetValue(userId.ToString("N"), out var items)) return Array.Empty<Guid>();
-            return items.Where(pair => Guid.TryParse(pair.Key, out var id) &&
-                    (id == identity.Id || pair.Value.Item is { } saved && SameTitle(saved, identity)))
-                .Select(pair => Guid.Parse(pair.Key)).ToArray();
+            return GetMatchingItemIdsLocked(items, identity);
+        }
+    }
+
+    private static Guid[] GetMatchingItemIdsLocked(Dictionary<string, Entry> items, BaseItemDto identity) =>
+        items.Where(pair => Guid.TryParse(pair.Key, out var id) &&
+                (id == identity.Id || pair.Value.Item is { } saved && SameTitle(saved, identity)))
+            .Select(pair => Guid.Parse(pair.Key)).ToArray();
+
+    /// <summary>
+    /// Removes the item (and any cross-import equivalents) from this user's Continue Watching state,
+    /// flushes the change to disk immediately, and suppresses trailing progress/stop reports briefly.
+    /// </summary>
+    public void DismissResumeItems(Guid userId, Guid itemId, BaseItemDto? identity = null, IEnumerable<Guid>? relatedItemIds = null)
+    {
+        if (userId == Guid.Empty || itemId == Guid.Empty) return;
+        PendingSnapshot? pending = null;
+        lock (_lock)
+        {
+            var idsToRemove = new HashSet<Guid> { itemId };
+            if (relatedItemIds != null)
+            {
+                foreach (Guid relatedId in relatedItemIds)
+                {
+                    if (relatedId != Guid.Empty) idsToRemove.Add(relatedId);
+                }
+            }
+
+            BaseItemDto? effectiveIdentity = identity;
+            if (_state.TryGetValue(userId.ToString("N"), out var items))
+            {
+                if (effectiveIdentity == null && items.TryGetValue(itemId.ToString("N"), out var existing) && existing.Item != null)
+                {
+                    effectiveIdentity = existing.Item;
+                }
+
+                if (effectiveIdentity != null)
+                {
+                    foreach (Guid matched in GetMatchingItemIdsLocked(items, effectiveIdentity))
+                    {
+                        idsToRemove.Add(matched);
+                    }
+                }
+
+                bool changed = false;
+                foreach (Guid id in idsToRemove)
+                {
+                    changed |= items.Remove(id.ToString("N"));
+                }
+
+                if (changed)
+                {
+                    if (items.Count == 0) _state.Remove(userId.ToString("N"));
+                    pending = PreparePersistenceLocked(flushImmediately: true);
+                }
+            }
+
+            RecordDismissalLocked(userId, itemId, idsToRemove, effectiveIdentity);
+        }
+
+        if (pending is { } snapshot)
+        {
+            WriteSnapshot(snapshot.Version, snapshot.Payload);
+        }
+    }
+
+    public bool IsRecentlyDismissed(Guid userId, Guid itemId, BaseItemDto? identity = null)
+    {
+        if (userId == Guid.Empty) return false;
+        lock (_lock)
+        {
+            var list = PruneAndGetDismissalsLocked(userId, DateTime.UtcNow);
+            if (list == null) return false;
+            foreach (var entry in list)
+            {
+                if (MatchesDismissal(entry, itemId, identity)) return true;
+            }
+            return false;
+        }
+    }
+
+    public void ClearDismissal(Guid userId, Guid itemId, BaseItemDto? identity = null)
+    {
+        if (userId == Guid.Empty) return;
+        lock (_lock)
+        {
+            var list = PruneAndGetDismissalsLocked(userId, DateTime.UtcNow);
+            if (list == null) return;
+            list.RemoveAll(entry => MatchesDismissal(entry, itemId, identity));
+            if (list.Count == 0) _dismissals.Remove(userId.ToString("N"));
         }
     }
 
     public void RemoveResumeItems(Guid userId, IEnumerable<Guid> itemIds)
     {
+        PendingSnapshot? pending = null;
         lock (_lock)
         {
             if (!_state.TryGetValue(userId.ToString("N"), out var items)) return;
@@ -85,13 +241,19 @@ public sealed class VirtualResumeTracker
             foreach (Guid id in itemIds) changed |= items.Remove(id.ToString("N"));
             if (!changed) return;
             if (items.Count == 0) _state.Remove(userId.ToString("N"));
-            Save();
+            pending = PreparePersistenceLocked(flushImmediately: true);
+        }
+
+        if (pending is { } snapshot)
+        {
+            WriteSnapshot(snapshot.Version, snapshot.Payload);
         }
     }
 
-    public void UpdateResumeItems(Guid userId, IEnumerable<Guid> itemIds, long playbackPositionTicks)
+    public void UpdateResumeItems(Guid userId, IEnumerable<Guid> itemIds, long playbackPositionTicks, bool flushImmediately = true)
     {
         if (playbackPositionTicks <= 0) { RemoveResumeItems(userId, itemIds); return; }
+        PendingSnapshot? pending = null;
         lock (_lock)
         {
             bool changed = false;
@@ -101,10 +263,15 @@ public sealed class VirtualResumeTracker
                 if (entry == null) continue;
                 entry.PositionTicks = playbackPositionTicks;
                 entry.LastPlayedDate = DateTime.UtcNow;
-                if (entry.Item != null) entry.Item = ForUser(entry.Item, UserData(id, entry));
+                if (entry.Item != null) entry.Item = WithUserData(entry.Item, UserData(id, entry));
                 changed = true;
             }
-            if (changed) Save();
+            if (changed) pending = PreparePersistenceLocked(flushImmediately);
+        }
+
+        if (pending is { } snapshot)
+        {
+            WriteSnapshot(snapshot.Version, snapshot.Payload);
         }
     }
 
@@ -128,11 +295,11 @@ public sealed class VirtualResumeTracker
                 ProviderMatches("SeriesImdb", "SeriesTmdb", "SeriesTvdb", "SeriesAniList"));
     }
 
-    private void RemoveCore(Guid userId, Guid itemId)
+    private PendingSnapshot? RemoveCoreLocked(Guid userId, Guid itemId)
     {
-        if (!_state.TryGetValue(userId.ToString("N"), out var items) || !items.Remove(itemId.ToString("N"))) return;
+        if (!_state.TryGetValue(userId.ToString("N"), out var items) || !items.Remove(itemId.ToString("N"))) return null;
         if (items.Count == 0) _state.Remove(userId.ToString("N"));
-        Save(); // Position and snapshot disappear in the same durable replacement.
+        return PreparePersistenceLocked(flushImmediately: true); // Position and snapshot disappear in the same durable replacement.
     }
 
     public long GetResumeTicks(Guid userId, Guid itemId)
@@ -188,6 +355,87 @@ public sealed class VirtualResumeTracker
         return items;
     }
 
+    private List<DismissalEntry>? PruneAndGetDismissalsLocked(Guid userId, DateTime nowUtc)
+    {
+        var key = userId.ToString("N");
+        if (!_dismissals.TryGetValue(key, out var list)) return null;
+        list.RemoveAll(entry => entry.ExpiresAtUtc <= nowUtc);
+        if (list.Count == 0)
+        {
+            _dismissals.Remove(key);
+            return null;
+        }
+        return list;
+    }
+
+    private void RecordDismissalLocked(Guid userId, Guid itemId, HashSet<Guid> relatedIds, BaseItemDto? identity)
+    {
+        if (DismissalSuppressionWindow <= TimeSpan.Zero) return;
+        DateTime nowUtc = DateTime.UtcNow;
+        var key = userId.ToString("N");
+        var list = PruneAndGetDismissalsLocked(userId, nowUtc);
+        if (list == null)
+        {
+            list = new List<DismissalEntry>();
+            _dismissals[key] = list;
+        }
+
+        BaseItemDto? detached = DetachIdentity(identity);
+        list.RemoveAll(existing => MatchesDismissal(existing, itemId, detached) ||
+            relatedIds.Any(id => existing.ItemId == id || existing.RelatedIds.Contains(id)));
+        while (list.Count >= MaxDismissalsPerUser)
+        {
+            list.RemoveAt(0);
+        }
+
+        list.Add(new DismissalEntry
+        {
+            ItemId = itemId,
+            RelatedIds = relatedIds,
+            Identity = detached,
+            ExpiresAtUtc = nowUtc + DismissalSuppressionWindow
+        });
+    }
+
+    private static bool MatchesDismissal(DismissalEntry entry, Guid itemId, BaseItemDto? identity)
+    {
+        if (itemId != Guid.Empty && (entry.ItemId == itemId || entry.RelatedIds.Contains(itemId)))
+        {
+            return true;
+        }
+
+        if (identity != null)
+        {
+            if (identity.Id != Guid.Empty && (entry.ItemId == identity.Id || entry.RelatedIds.Contains(identity.Id)))
+            {
+                return true;
+            }
+
+            if (entry.Identity != null && SameTitle(entry.Identity, identity))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static BaseItemDto? DetachIdentity(BaseItemDto? item)
+    {
+        if (item == null) return null;
+        return new BaseItemDto
+        {
+            Id = item.Id,
+            Type = item.Type,
+            SeriesId = item.SeriesId,
+            ParentIndexNumber = item.ParentIndexNumber,
+            IndexNumber = item.IndexNumber,
+            ProviderIds = item.ProviderIds == null
+                ? null
+                : new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase)
+        };
+    }
+
     private static UserItemDataDto UserData(Guid itemId, Entry entry) => new()
     {
         Key = itemId.ToString("N"), PlaybackPositionTicks = entry.PositionTicks,
@@ -196,13 +444,33 @@ public sealed class VirtualResumeTracker
 
     private static BaseItemDto ForUser(BaseItemDto item, UserItemDataDto userData)
     {
-        // Snapshots outlive the catalog cache. Detach nested sources/provider dictionaries as well
+        // Snapshots outlive the catalog cache. Detach nested provider dictionaries/arrays as well
         // as UserData so callers cannot mutate either another response or the persisted snapshot,
         // and strip MediaSources/Path so direct or token-bearing stream URLs are never written to disk.
-        var copy = JsonSerializer.Deserialize<BaseItemDto>(JsonSerializer.Serialize(item))!;
+        var copy = WithUserData(item, userData);
+        if (item.ProviderIds != null)
+        {
+            copy.ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (item.Genres != null)
+        {
+            copy.Genres = item.Genres.ToArray();
+        }
+
+        if (item.Tags != null)
+        {
+            copy.Tags = item.Tags.ToArray();
+        }
+
+        return copy;
+    }
+
+    private static BaseItemDto WithUserData(BaseItemDto item, UserItemDataDto userData)
+    {
+        var copy = VirtualItemProjection.ForUser(item, userData);
         copy.MediaSources = null;
         copy.Path = null;
-        copy.UserData = VirtualItemProjection.CloneUserData(userData);
         return copy;
     }
 
@@ -240,20 +508,78 @@ public sealed class VirtualResumeTracker
         }
     }
 
-    private void Save()
+    private PendingSnapshot? PreparePersistenceLocked(bool flushImmediately)
     {
-        var temporary = StoragePath + ".tmp";
+        var version = ++_stateVersion;
+        if (flushImmediately)
+        {
+            return new PendingSnapshot(version, JsonSerializer.SerializeToUtf8Bytes(_state));
+        }
+
+        if (!_flushScheduled)
+        {
+            _flushScheduled = true;
+            _ = Task.Run(FlushDebouncedAsync);
+        }
+
+        return null;
+    }
+
+    private async Task FlushDebouncedAsync()
+    {
         try
         {
-            Directory.CreateDirectory(_directory);
-            using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            if (FlushDebounceDelay > TimeSpan.Zero)
             {
-                JsonSerializer.Serialize(file, _state);
-                file.Flush(flushToDisk: true);
+                await Task.Delay(FlushDebounceDelay).ConfigureAwait(false);
             }
-            File.Move(temporary, StoragePath, overwrite: true);
+
+            PendingSnapshot? pending = null;
+            lock (_lock)
+            {
+                _flushScheduled = false;
+                if (_stateVersion > Volatile.Read(ref _flushedVersion))
+                {
+                    pending = new PendingSnapshot(_stateVersion, JsonSerializer.SerializeToUtf8Bytes(_state));
+                }
+            }
+
+            if (pending is { } snapshot)
+            {
+                WriteSnapshot(snapshot.Version, snapshot.Payload);
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        { _logger.LogWarning("[Mediarow] Could not save virtual resume state ({ErrorType})", ex.GetType().Name); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _logger.LogWarning("[Mediarow] Could not flush virtual resume state ({ErrorType})", ex.GetType().Name);
+        }
+    }
+
+    private void WriteSnapshot(long version, byte[] payload)
+    {
+        lock (_ioLock)
+        {
+            if (version <= _flushedVersion)
+            {
+                return;
+            }
+
+            var temporary = StoragePath + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(_directory);
+                using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    file.Write(payload, 0, payload.Length);
+                    file.Flush(flushToDisk: true);
+                }
+                File.Move(temporary, StoragePath, overwrite: true);
+                Volatile.Write(ref _flushedVersion, version);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning("[Mediarow] Could not save virtual resume state ({ErrorType})", ex.GetType().Name);
+            }
+        }
     }
 }

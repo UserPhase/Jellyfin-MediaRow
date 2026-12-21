@@ -101,6 +101,22 @@ public sealed class AppLibraryTests
     }
 
     [Fact]
+    public void QueryItems_HonorsZeroLimitAsCountOnlyQuery()
+    {
+        var result = AppLibraryFilter.QueryItems(Items, new Dictionary<string, object?>
+        {
+            ["limit"] = (int?)0
+        });
+
+        Assert.Equal(3, result.TotalRecordCount);
+        Assert.Empty(result.Items);
+
+        var unlimited = AppLibraryFilter.QueryItems(Items, new Dictionary<string, object?>());
+        Assert.Equal(3, unlimited.TotalRecordCount);
+        Assert.Equal(3, unlimited.Items.Count);
+    }
+
+    [Fact]
     public void QueryItems_ReturnsNothingForPersonalFilters()
     {
         Assert.Equal(0, AppLibraryFilter.QueryItems(Items, new Dictionary<string, object?> { ["isFavorite"] = (bool?)true }).TotalRecordCount);

@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Net;
 using Jellyfin.Plugin.Mediarow.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -70,7 +71,8 @@ public sealed class AioStreamsSourceController(
                         targetUri,
                         (uri, sameOrigin) => BuildRequest(target, uri, sameOrigin, omitRange: forceFullManifest, omitIfRange: recovered),
                         OutboundHttpSecurity.RelayHeaderTimeout,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        skipInitialValidation: true).ConfigureAwait(false);
                 }
                 catch (HttpRequestException ex) when (!retried && !OutboundHttpSecurity.IsPolicyRejection(ex))
                 {
@@ -204,11 +206,35 @@ public sealed class AioStreamsSourceController(
         await using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         var buffer = ArrayPool<byte>.Shared.Rent(StreamCopyBufferSize);
         using var readTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        long readStartTicks = 0;
+        Timer? watchdog = null;
+        if (idleTimeout != Timeout.InfiniteTimeSpan && idleTimeout > TimeSpan.Zero)
+        {
+            var checkInterval = idleTimeout <= TimeSpan.FromMilliseconds(500)
+                ? TimeSpan.FromMilliseconds(Math.Max(15, idleTimeout.TotalMilliseconds / 2))
+                : TimeSpan.FromSeconds(Math.Min(5, idleTimeout.TotalSeconds / 4));
+            watchdog = new Timer(_ =>
+            {
+                var started = Volatile.Read(ref readStartTicks);
+                if (started != 0 && Stopwatch.GetElapsedTime(started) >= idleTimeout)
+                {
+                    try
+                    {
+                        readTimeoutCts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }, null, checkInterval, checkInterval);
+        }
+
         try
         {
             while (true)
             {
-                readTimeoutCts.CancelAfter(idleTimeout);
+                var now = Stopwatch.GetTimestamp();
+                Volatile.Write(ref readStartTicks, now == 0 ? 1 : now);
                 int read;
                 try
                 {
@@ -220,10 +246,7 @@ public sealed class AioStreamsSourceController(
                 }
                 finally
                 {
-                    if (!readTimeoutCts.IsCancellationRequested)
-                    {
-                        readTimeoutCts.CancelAfter(Timeout.InfiniteTimeSpan);
-                    }
+                    Volatile.Write(ref readStartTicks, 0);
                 }
 
                 if (read == 0)
@@ -236,6 +259,7 @@ public sealed class AioStreamsSourceController(
         }
         finally
         {
+            watchdog?.Dispose();
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }

@@ -39,9 +39,19 @@ public sealed class LanguagePlaybackStartConsumer(
             return Task.CompletedTask;
         }
 
-        if (eventArgs.Item is Episode startingEpisode)
+        if (eventArgs.Item is Episode startingEpisode && nativeAioProvider != null)
         {
-            nativeAioProvider?.PrefetchNextEpisodeStreams(startingEpisode);
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    nativeAioProvider.PrefetchNextEpisodeStreams(startingEpisode);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug("[Mediarow] Next-episode prefetch skipped for {Item} ({ErrorType})", startingEpisode.Name, ex.GetType().Name);
+                }
+            });
         }
 
         var playId = PlaybackTrace.Recall(eventArgs.Item.Id) ?? "-";

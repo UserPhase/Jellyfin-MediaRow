@@ -40,6 +40,7 @@ public sealed class AioStreamsPlaybackFilter(
             return;
         }
 
+        var originalItemId = itemId;
         var item = libraryManager.GetItemById(itemId);
         bool resolvedFromVirtual = false;
         if (item == null && itemCache?.GetItem(itemId) is { } cached && SearchResultFactory.IsDynamicItem(cached))
@@ -218,15 +219,31 @@ public sealed class AioStreamsPlaybackFilter(
                 var bodyMediaSourceProp = body?.GetType().GetProperty("MediaSourceId");
                 var bodyLiveStreamProp = body?.GetType().GetProperty("LiveStreamId");
                 var bodyAutoOpenProp = body?.GetType().GetProperty("AutoOpenLiveStream");
-                var selected = selectedArgument as string ?? bodyMediaSourceProp?.GetValue(body) as string;
-                var liveStream = liveArgument as string ?? bodyLiveStreamProp?.GetValue(body) as string;
+                var selectedArgumentValue = selectedArgument as string;
+                var liveArgumentValue = liveArgument as string;
+                var selected = !string.IsNullOrWhiteSpace(selectedArgumentValue)
+                    ? selectedArgumentValue
+                    : bodyMediaSourceProp?.GetValue(body) as string;
+                var liveStream = !string.IsNullOrWhiteSpace(liveArgumentValue)
+                    ? liveArgumentValue
+                    : bodyLiveStreamProp?.GetValue(body) as string;
 
-                if (string.IsNullOrWhiteSpace(liveStream))
+                if (!string.IsNullOrWhiteSpace(liveStream))
                 {
-                    if (string.IsNullOrWhiteSpace(selected))
+                    if (string.IsNullOrWhiteSpace(liveArgumentValue) && context.ActionArguments.ContainsKey("liveStreamId"))
+                    {
+                        context.ActionArguments["liveStreamId"] = liveStream;
+                    }
+                }
+                else
+                {
+                    if (IsDefaultMediaSourceSelection(selected, itemId, originalItemId))
                     {
                         context.ActionArguments["mediaSourceId"] = candidates[0].Id;
-                        bodyMediaSourceProp?.SetValue(body, candidates[0].Id);
+                        if (bodyMediaSourceProp?.CanWrite == true)
+                        {
+                            bodyMediaSourceProp.SetValue(body, candidates[0].Id);
+                        }
                     }
                     else if (!candidates.Any(source => source.Id.Equals(selected, StringComparison.OrdinalIgnoreCase)))
                     {
@@ -244,8 +261,19 @@ public sealed class AioStreamsPlaybackFilter(
 
                             logger.LogInformation("[Mediarow] Selected stream {SourceId} is no longer offered for item {ItemId}; using the best available stream", selected, itemId);
                             context.ActionArguments["mediaSourceId"] = candidates[0].Id;
-                            bodyMediaSourceProp?.SetValue(body, candidates[0].Id);
+                            if (bodyMediaSourceProp?.CanWrite == true)
+                            {
+                                bodyMediaSourceProp.SetValue(body, candidates[0].Id);
+                            }
                         }
+                        else if (string.IsNullOrWhiteSpace(selectedArgumentValue) && context.ActionArguments.ContainsKey("mediaSourceId"))
+                        {
+                            context.ActionArguments["mediaSourceId"] = selected;
+                        }
+                    }
+                    else if (string.IsNullOrWhiteSpace(selectedArgumentValue) && context.ActionArguments.ContainsKey("mediaSourceId"))
+                    {
+                        context.ActionArguments["mediaSourceId"] = selected;
                     }
 
                     // Negotiate with real tracks in this request, not a later client-specific live-stream request.
@@ -310,6 +338,23 @@ public sealed class AioStreamsPlaybackFilter(
             logger.LogDebug("[Mediarow] Play {PlayId}: AIOStreams {Action} for item {ItemId} in {Elapsed:F2} ms",
                 playId, descriptor.ActionName, itemId, elapsed);
         }
+    }
+
+    private static bool IsDefaultMediaSourceSelection(string? selected, Guid itemId, Guid originalItemId)
+    {
+        if (string.IsNullOrWhiteSpace(selected))
+        {
+            return true;
+        }
+
+        var trimmed = selected.Trim();
+        if (trimmed.Equals(itemId.ToString("N"), StringComparison.OrdinalIgnoreCase) ||
+            (originalItemId != itemId && trimmed.Equals(originalItemId.ToString("N"), StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return Guid.TryParse(trimmed, out var parsed) && (parsed == itemId || parsed == originalItemId);
     }
 
     private static BaseItemDto? ResolveVirtualParentSeries(BaseItemDto episode, DynamicItemCache? cache)

@@ -146,10 +146,11 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         }
 
         var nextEpisodeNumber = episodeNumber + 1;
+        var hasSeasonParent = current.SeasonId != Guid.Empty;
         var episodes = _libraryManager.GetItemsResult(new InternalItemsQuery
         {
-            ParentId = current.SeriesId,
-            Recursive = true,
+            ParentId = hasSeasonParent ? current.SeasonId : current.SeriesId,
+            Recursive = !hasSeasonParent,
             IncludeItemTypes = [BaseItemKind.Episode]
         }).Items;
 
@@ -200,17 +201,79 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
             return null;
         }
 
+        return BuildDetailSources(item, title, cached);
+    }
+
+    /// <summary>
+    /// Returns source choices for a movie detail page, awaiting a bounded lookup on cache miss so versions appear
+    /// on first open. Leaves the shared in-flight lookup running in <see cref="AIOStreamsClient"/> on timeout.
+    /// </summary>
+    internal async Task<MediaSourceInfo[]?> GetDetailSourcesAsync(BaseItem item, CancellationToken cancellationToken)
+    {
+        if (GetStreamTitle(item) is not { } title)
+        {
+            return null;
+        }
+
+        var preferredLanguages = PreferredSourceLanguages(item);
+        var cached = _resolver.GetCachedResolution(item.Id, title, preferredLanguages);
+        if (cached != null)
+        {
+            return BuildDetailSources(item, title, cached);
+        }
+
+        var waitMs = GetDetailLookupTimeoutMs();
+        if (waitMs <= 0)
+        {
+            _ = PrefetchAsync(title);
+            return null;
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(waitMs);
+        try
+        {
+            var resolved = await _resolver.ResolveAsync(item.Id, title, preferredLanguages, forceRefresh: false, timeout.Token).ConfigureAwait(false);
+            return BuildDetailSources(item, title, resolved);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("[Mediarow] Detail stream lookup for item {ItemId} exceeded {TimeoutMs} ms; returning without versions while lookup completes in background",
+                item.Id, waitMs);
+            return null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug("[Mediarow] Detail stream lookup unavailable for item {ItemId} ({ErrorType})", item.Id, ex.GetType().Name);
+            return null;
+        }
+    }
+
+    private int GetDetailLookupTimeoutMs()
+    {
+        var configured = Config.AioStreamsDetailsLookupTimeoutMs;
+        if (configured <= 0)
+        {
+            return 0;
+        }
+
+        var lookupCap = Math.Clamp(Config.AioStreamsLookupTimeoutMs, 100, 30000);
+        return Math.Min(Math.Clamp(configured, 1, 10000), lookupCap);
+    }
+
+    private MediaSourceInfo[] BuildDetailSources(BaseItem item, StreamTitle title, StreamResolution resolution)
+    {
         // Mirror Jellyfin's SetKeyProperties for details displayed without running all media-source providers.
         var prefix = GetType().FullName!.GetMD5().ToString("N", CultureInfo.InvariantCulture) + "_";
-        var sources = new MediaSourceInfo[cached.Candidates.Count];
+        var sources = new MediaSourceInfo[resolution.Candidates.Count];
         for (var i = 0; i < sources.Length; i++)
         {
-            var source = CreateSource(item, title, cached.Candidates[i], registerRelay: false);
+            var source = CreateSource(item, title, resolution.Candidates[i], registerRelay: false);
             source.OpenToken = prefix + source.OpenToken;
             sources[i] = source;
         }
 
-        if (sources.Length > 0 && !HlsProbeService.LooksLikeOneTimeTokenUrl(cached.Candidates[0].Url))
+        if (sources.Length > 0 && !HlsProbeService.LooksLikeOneTimeTokenUrl(resolution.Candidates[0].Url))
         {
             WarmProbe(sources[0]);
         }
@@ -355,7 +418,22 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
     }
 
     private IReadOnlyList<string> PreferredSourceLanguages(BaseItem item) =>
-        CurrentLanguagePreference(item)?.SourceLanguages(item.GetInheritedOriginalLanguage()) ?? [];
+        CurrentLanguagePreference(item)?.SourceLanguages(GetInheritedOriginalLanguage(item)) ?? [];
+
+    private string? GetInheritedOriginalLanguage(BaseItem item)
+    {
+        if (!string.IsNullOrWhiteSpace(item.OriginalLanguage))
+        {
+            return item.OriginalLanguage;
+        }
+
+        if (item is Episode episode && episode.SeriesId != Guid.Empty)
+        {
+            return _libraryManager.GetItemById(episode.SeriesId)?.OriginalLanguage;
+        }
+
+        return null;
+    }
 
     private sealed record PendingRelay(Guid ItemId, StreamTitle Title, StreamCandidate Candidate);
 
@@ -567,7 +645,7 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         }
         if (CurrentLanguagePreference(item) is { } preference)
         {
-            var selection = TrackLanguageSelector.Select(source.MediaStreams, preference, item.GetInheritedOriginalLanguage());
+            var selection = TrackLanguageSelector.Select(source.MediaStreams, preference, GetInheritedOriginalLanguage(item));
             if (selection.AudioStreamIndex is { } audioIndex)
             {
                 PreferAudio(source, source.MediaStreams.First(stream => stream.Index == audioIndex));

@@ -94,7 +94,8 @@ public sealed class HomeSectionManager
         }
         // Resume state changes on every playback/reset report. Cache discovery metadata only;
         // an old resume response must not resurrect a completed or removed title.
-        bool cacheResult = section is not VirtualContinueWatchingSection;
+        bool cacheResult = section is not VirtualContinueWatchingSection &&
+            !section.Id.Equals("Mediarow_ContinueWatching", StringComparison.OrdinalIgnoreCase);
         if (cacheResult && _cache.TryGetValue<QueryResult<BaseItemDto>>(cacheKey, out QueryResult<BaseItemDto>? cached) && cached != null)
         {
             return cached;

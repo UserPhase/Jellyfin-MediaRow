@@ -1,0 +1,443 @@
+using System.Reflection;
+using System.Security.Claims;
+using Jellyfin.Data;
+using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
+using Jellyfin.Plugin.Mediarow.Api;
+using Jellyfin.Plugin.Mediarow.Configuration;
+using Jellyfin.Plugin.Mediarow.Filters;
+using Jellyfin.Plugin.Mediarow.HomeScreen;
+using Jellyfin.Plugin.Mediarow.Services;
+using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Globalization;
+using MediaBrowser.Model.Querying;
+using MediaBrowser.Model.Serialization;
+using MediaBrowser.Model.Session;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Jellyfin.Plugin.Mediarow.Tests;
+
+[Collection("PluginInstance")]
+public sealed class ContinueWatchingRemovalTests
+{
+    [Fact]
+    public async Task RemoveVirtualOnlyItemClearsTrackerPersistsAcrossReloadAndDisablesHttpCache()
+    {
+        using var f = new Fixture();
+        var movie = f.VirtualMovie("tt0113277");
+        f.Cache.StoreItem(movie);
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        tracker.SaveResumeItem(f.UserA.Id, movie, 12_000_000);
+
+        var manager = f.CreateManager(tracker);
+        var controller = f.CreateHomeController(f.UserA, tracker, manager);
+
+        var before = await controller.GetSection("Mediarow_ContinueWatching", f.UserA.Id);
+        Assert.Single(before.Value!.Items);
+        Assert.Equal("no-store", controller.Response.Headers.CacheControl.ToString());
+
+        Assert.IsType<NoContentResult>(controller.RemoveFromContinueWatching(movie.Id, f.UserA.Id));
+
+        Assert.Equal(0, tracker.GetResumeTicks(f.UserA.Id, movie.Id));
+        Assert.Empty(tracker.GetTrackedItemSnapshots(f.UserA.Id));
+        Assert.Empty((await manager.ExecuteAsync("Mediarow_ContinueWatching", new HomeSectionRequest { UserId = f.UserA.Id })).Items);
+
+        // Reload from disk to verify durable removal.
+        var reloaded = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        Assert.Equal(0, reloaded.GetResumeTicks(f.UserA.Id, movie.Id));
+        Assert.Empty(reloaded.GetTrackedItemSnapshots(f.UserA.Id));
+    }
+
+    [Fact]
+    public void RemoveImportedNativeItemClearsBothVirtualTrackerAndNativeUserDataPreservingPlayedState()
+    {
+        using var f = new Fixture();
+        var virtualMovie = f.VirtualMovie("tt0468569");
+        f.Cache.StoreItem(virtualMovie);
+        var nativeMovie = new VisibleMovie
+        {
+            Id = Guid.NewGuid(),
+            Name = "The Dark Knight",
+            RunTimeTicks = 90_000_000,
+            ProviderIds = new() { ["Imdb"] = "tt0468569" }
+        };
+        f.LibraryItems[nativeMovie.Id] = nativeMovie;
+
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        tracker.SaveResumeItem(f.UserA.Id, virtualMovie, 25_000_000);
+
+        var lastPlayed = new DateTime(2026, 4, 1, 12, 0, 0, DateTimeKind.Utc);
+        f.SetNativeUserData(f.UserA.Id, nativeMovie.Id, new UserItemData
+        {
+            Key = nativeMovie.Id.ToString("N"),
+            PlaybackPositionTicks = 25_000_000,
+            Played = true,
+            PlayCount = 2,
+            IsFavorite = true,
+            LastPlayedDate = lastPlayed
+        });
+
+        var controller = f.CreateHomeController(f.UserA, tracker, f.CreateManager(tracker));
+        Assert.IsType<NoContentResult>(controller.RemoveFromContinueWatching(virtualMovie.Id, f.UserA.Id));
+
+        Assert.Empty(tracker.GetTrackedItemSnapshots(f.UserA.Id));
+        var updated = f.GetNativeUserData(f.UserA.Id, nativeMovie.Id);
+        Assert.Equal(0, updated.PlaybackPositionTicks);
+        Assert.True(updated.Played);
+        Assert.Equal(2, updated.PlayCount);
+        Assert.True(updated.IsFavorite);
+        Assert.Equal(lastPlayed, updated.LastPlayedDate);
+        Assert.Equal(1, f.SaveUserDataCalls);
+        Assert.Equal(UserDataSaveReason.UpdateUserData, f.LastSaveReason);
+    }
+
+    [Fact]
+    public void RemoveByNativeIdAlsoClearsFormerVirtualIdentityAndPreservesMultiUserIsolation()
+    {
+        using var f = new Fixture();
+        var virtualMovie = f.VirtualMovie("tt1375666");
+        f.Cache.StoreItem(virtualMovie);
+        var nativeMovie = new VisibleMovie
+        {
+            Id = Guid.NewGuid(),
+            Name = "Inception",
+            RunTimeTicks = 88_000_000,
+            ProviderIds = new() { ["Imdb"] = "tt1375666" }
+        };
+        f.LibraryItems[nativeMovie.Id] = nativeMovie;
+
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        tracker.SaveResumeItem(f.UserA.Id, virtualMovie, 15_000_000);
+        tracker.SaveResumeItem(f.UserB.Id, virtualMovie, 33_000_000);
+
+        f.SetNativeUserData(f.UserA.Id, nativeMovie.Id, new UserItemData { Key = "a", PlaybackPositionTicks = 15_000_000 });
+        f.SetNativeUserData(f.UserB.Id, nativeMovie.Id, new UserItemData { Key = "b", PlaybackPositionTicks = 33_000_000 });
+
+        var controller = f.CreateHomeController(f.UserA, tracker, f.CreateManager(tracker));
+        Assert.IsType<NoContentResult>(controller.RemoveFromContinueWatching(nativeMovie.Id, f.UserA.Id));
+
+        // User A is cleared in both virtual tracker and native UserData.
+        Assert.Empty(tracker.GetTrackedItemSnapshots(f.UserA.Id));
+        Assert.Equal(0, f.GetNativeUserData(f.UserA.Id, nativeMovie.Id).PlaybackPositionTicks);
+
+        // User B is completely untouched.
+        Assert.Equal(33_000_000, tracker.GetResumeTicks(f.UserB.Id, virtualMovie.Id));
+        Assert.Single(tracker.GetTrackedItemSnapshots(f.UserB.Id));
+        Assert.Equal(33_000_000, f.GetNativeUserData(f.UserB.Id, nativeMovie.Id).PlaybackPositionTicks);
+    }
+
+    [Fact]
+    public async Task TrailingPlaybackStoppedDoesNotResurrectDismissedItemUntilNewPlaybackStarts()
+    {
+        using var f = new Fixture();
+        var virtualMovie = f.VirtualMovie("tt0133093");
+        f.Cache.StoreItem(virtualMovie);
+        var nativeMovie = new VisibleMovie
+        {
+            Id = Guid.NewGuid(),
+            Name = "The Matrix",
+            RunTimeTicks = 80_000_000,
+            ProviderIds = new() { ["Imdb"] = "tt0133093" }
+        };
+        f.LibraryItems[nativeMovie.Id] = nativeMovie;
+
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        tracker.SaveResumeItem(f.UserA.Id, virtualMovie, 18_000_000);
+        f.SetNativeUserData(f.UserA.Id, nativeMovie.Id, new UserItemData { Key = "m", PlaybackPositionTicks = 18_000_000 });
+
+        var controller = f.CreateHomeController(f.UserA, tracker, f.CreateManager(tracker));
+        Assert.IsType<NoContentResult>(controller.RemoveFromContinueWatching(virtualMovie.Id, f.UserA.Id));
+
+        var filter = new VirtualPlaybackProgressFilter(
+            f.Cache, tracker, NullLogger<VirtualPlaybackProgressFilter>.Instance,
+            f.Guard(), f.Library, f.Users, f.UserData);
+
+        // Trailing ReportPlaybackStopped for the virtual item must be suppressed.
+        var trailingVirtualStop = f.ActionContext(f.UserA, "Playstate", "ReportPlaybackStopped", new()
+        {
+            ["info"] = new PlaybackStopInfo { ItemId = virtualMovie.Id, PositionTicks = 18_500_000 }
+        });
+        await filter.OnActionExecutionAsync(trailingVirtualStop, () => Task.FromResult(
+            new ActionExecutedContext(trailingVirtualStop, [], new object()) { Result = new NoContentResult() }));
+        Assert.Equal(0, tracker.GetResumeTicks(f.UserA.Id, virtualMovie.Id));
+        Assert.Empty(tracker.GetTrackedItemSnapshots(f.UserA.Id));
+
+        // Trailing ReportPlaybackStopped for the native copy (simulating Jellyfin writing position back during next()) must also be reset.
+        var trailingNativeStop = f.ActionContext(f.UserA, "Playstate", "ReportPlaybackStopped", new()
+        {
+            ["info"] = new PlaybackStopInfo { ItemId = nativeMovie.Id, PositionTicks = 18_500_000 }
+        });
+        await filter.OnActionExecutionAsync(trailingNativeStop, () =>
+        {
+            f.GetNativeUserData(f.UserA.Id, nativeMovie.Id).PlaybackPositionTicks = 18_500_000;
+            return Task.FromResult(new ActionExecutedContext(trailingNativeStop, [], new object()) { Result = new NoContentResult() });
+        });
+        Assert.Equal(0, f.GetNativeUserData(f.UserA.Id, nativeMovie.Id).PlaybackPositionTicks);
+        Assert.Empty(new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance).GetTrackedItemSnapshots(f.UserA.Id));
+
+        // A new explicit ReportPlaybackStart clears the dismissal so future progress saves normally.
+        var newStart = f.ActionContext(f.UserA, "Playstate", "ReportPlaybackStart", new()
+        {
+            ["info"] = new PlaybackStartInfo { ItemId = virtualMovie.Id, PositionTicks = 0 }
+        });
+        await filter.OnActionExecutionAsync(newStart, () => Task.FromResult(
+            new ActionExecutedContext(newStart, [], new object()) { Result = new NoContentResult() }));
+
+        var newProgress = f.ActionContext(f.UserA, "Playstate", "ReportPlaybackStopped", new()
+        {
+            ["info"] = new PlaybackStopInfo { ItemId = virtualMovie.Id, PositionTicks = 22_000_000 }
+        });
+        await filter.OnActionExecutionAsync(newProgress, () => Task.FromResult(
+            new ActionExecutedContext(newProgress, [], new object()) { Result = new NoContentResult() }));
+        Assert.Equal(22_000_000, tracker.GetResumeTicks(f.UserA.Id, virtualMovie.Id));
+    }
+
+    [Fact]
+    public void AuthorizationEnforcesCallerIdentityCrossUserDenialAndHiddenNativeProtection()
+    {
+        using var f = new Fixture();
+        var movie = f.VirtualMovie("tt0110912");
+        var hiddenNative = new FolderHiddenMovie
+        {
+            Id = Guid.NewGuid(),
+            Name = "Hidden",
+            ProviderIds = new() { ["Imdb"] = "tt9999999" }
+        };
+        f.LibraryItems[hiddenNative.Id] = hiddenNative;
+
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        tracker.SaveResumeItem(f.UserB.Id, movie, 10_000_000);
+        f.SetNativeUserData(f.UserA.Id, hiddenNative.Id, new UserItemData { Key = "hidden", PlaybackPositionTicks = 9_000_000 });
+
+        var manager = f.CreateManager(tracker);
+
+        // Unauthenticated caller -> 401.
+        var anonController = f.CreateHomeController(null, tracker, manager);
+        Assert.IsType<UnauthorizedResult>(anonController.RemoveFromContinueWatching(movie.Id, f.UserB.Id));
+        Assert.Equal(10_000_000, tracker.GetResumeTicks(f.UserB.Id, movie.Id));
+
+        // Non-admin User A targeting User B -> 403 and User B untouched.
+        var userAController = f.CreateHomeController(f.UserA, tracker, manager);
+        Assert.IsType<ForbidResult>(userAController.RemoveFromContinueWatching(movie.Id, f.UserB.Id));
+        Assert.Equal(10_000_000, tracker.GetResumeTicks(f.UserB.Id, movie.Id));
+
+        // Hidden native item -> 204 (no existence oracle) and native UserData is NOT mutated.
+        Assert.IsType<NoContentResult>(userAController.RemoveFromContinueWatching(hiddenNative.Id, f.UserA.Id));
+        Assert.Equal(9_000_000, f.GetNativeUserData(f.UserA.Id, hiddenNative.Id).PlaybackPositionTicks);
+
+        // Admin targeting User B -> 204 and clears User B.
+        var adminController = f.CreateHomeController(f.Admin, tracker, manager);
+        Assert.IsType<NoContentResult>(adminController.RemoveFromContinueWatching(movie.Id, f.UserB.Id));
+        Assert.Equal(0, tracker.GetResumeTicks(f.UserB.Id, movie.Id));
+    }
+
+    private sealed class VisibleMovie : Movie
+    {
+        public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => true;
+        public override bool IsVisibleStandalone(User user) => true;
+    }
+
+    private sealed class FolderHiddenMovie : Movie
+    {
+        public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => true;
+        public override bool IsVisibleStandalone(User user) => false;
+    }
+
+    private sealed class TestPlugin(IApplicationPaths paths, IXmlSerializer serializer, PluginConfiguration config)
+        : MediarowPlugin(paths, serializer, NullLogger<MediarowPlugin>.Instance)
+    {
+        public void SetConfig() => Configuration = config;
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        private readonly MediarowPlugin? _original = MediarowPlugin.Instance;
+        public readonly string Root = Path.Combine(Path.GetTempPath(), "mediarow-cw-remove-" + Guid.NewGuid().ToString("N"));
+        public readonly MemoryCache Memory = new(new MemoryCacheOptions());
+        public readonly User UserA = new("user-a", "test", "test") { Id = Guid.NewGuid() };
+        public readonly User UserB = new("user-b", "test", "test") { Id = Guid.NewGuid() };
+        public readonly User Admin = new("admin", "test", "test") { Id = Guid.NewGuid() };
+        public readonly PluginConfiguration Config = new() { StreamProvider = StreamProvider.Direct, HomeRowContentCategories = ["Movies", "Series"] };
+        public readonly IApplicationPaths Paths;
+        public readonly DynamicItemCache Cache;
+        public readonly Dictionary<Guid, BaseItem> LibraryItems = new();
+        private readonly Dictionary<(Guid UserId, Guid ItemId), UserItemData> _nativeData = new();
+        public int SaveUserDataCalls;
+        public UserDataSaveReason? LastSaveReason;
+        public readonly ILibraryManager Library;
+        public readonly IUserManager Users;
+        public readonly IUserDataManager UserData;
+
+        public Fixture()
+        {
+            Directory.CreateDirectory(Root);
+            Paths = Proxy<IApplicationPaths>.Create((_, _) => Root);
+            new TestPlugin(Paths, Proxy<IXmlSerializer>.Create((_, _) => null), Config).SetConfig();
+            UserA.SetPermission(PermissionKind.EnableAllFolders, true);
+            UserB.SetPermission(PermissionKind.EnableAllFolders, true);
+            Admin.SetPermission(PermissionKind.EnableAllFolders, true);
+            Admin.SetPermission(PermissionKind.IsAdministrator, true);
+            Cache = new(Memory, NullLogger<DynamicItemCache>.Instance);
+
+            Users = Proxy<IUserManager>.Create((method, args) => method.Name == "GetUserById"
+                ? (Guid)args![0]! switch
+                {
+                    var id when id == UserA.Id => UserA,
+                    var id when id == UserB.Id => UserB,
+                    var id when id == Admin.Id => Admin,
+                    _ => null
+                }
+                : null);
+
+            Library = Proxy<ILibraryManager>.Create((method, args) => method.Name switch
+            {
+                "GetItemById" => LibraryItems.GetValueOrDefault((Guid)args![0]!),
+                "GetItemsResult" => QueryLibrary((InternalItemsQuery)args![0]!),
+                "GetItemList" => QueryLibrary((InternalItemsQuery)args![0]!).Items.ToList(),
+                _ => null
+            });
+
+            UserData = Proxy<IUserDataManager>.Create((method, args) => method.Name switch
+            {
+                "GetUserData" => GetNativeUserData(((User)args![0]!).Id, ((BaseItem)args[1]!).Id),
+                "SaveUserData" => RecordSave((User)args![0]!, (BaseItem)args[1]!, (UserItemData)args[2]!, (UserDataSaveReason)args[3]!),
+                _ => null
+            });
+        }
+
+        private QueryResult<BaseItem> QueryLibrary(InternalItemsQuery query)
+        {
+            IEnumerable<BaseItem> matches = LibraryItems.Values;
+            if (query.HasAnyProviderId is { Count: > 0 } providers)
+            {
+                matches = matches.Where(item => providers.Any(pair =>
+                    item.ProviderIds != null &&
+                    item.ProviderIds.TryGetValue(pair.Key, out var value) &&
+                    string.Equals(value, pair.Value, StringComparison.OrdinalIgnoreCase)));
+            }
+
+            if (query.ParentId != Guid.Empty)
+            {
+                matches = matches.Where(item => item is Episode ep && ep.SeriesId == query.ParentId);
+            }
+
+            return new QueryResult<BaseItem>(matches.ToArray());
+        }
+
+        private object? RecordSave(User user, BaseItem item, UserItemData data, UserDataSaveReason reason)
+        {
+            SaveUserDataCalls++;
+            LastSaveReason = reason;
+            _nativeData[(user.Id, item.Id)] = data;
+            return null;
+        }
+
+        public void SetNativeUserData(Guid userId, Guid itemId, UserItemData data) => _nativeData[(userId, itemId)] = data;
+
+        public UserItemData GetNativeUserData(Guid userId, Guid itemId)
+        {
+            if (!_nativeData.TryGetValue((userId, itemId), out var data))
+            {
+                data = new UserItemData { Key = itemId.ToString("N") };
+                _nativeData[(userId, itemId)] = data;
+            }
+            return data;
+        }
+
+        public BaseItemDto VirtualMovie(string imdbId) => new()
+        {
+            Id = Guid.NewGuid(),
+            Type = BaseItemKind.Movie,
+            Name = "Test Movie",
+            OfficialRating = "PG-13",
+            RunTimeTicks = 80_000_000,
+            ProviderIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Mediarow"] = "virtual",
+                ["Imdb"] = imdbId
+            }
+        };
+
+        public UserPermissionGuard Guard() => new(
+            Users, Library,
+            Proxy<ILocalizationManager>.Create((_, _) => new ParentalRatingScore(10, null)),
+            Cache, Memory);
+
+        public HomeSectionManager CreateManager(VirtualResumeTracker tracker)
+        {
+            var manager = new HomeSectionManager(Memory, NullLogger<HomeSectionManager>.Instance);
+            manager.Register(new VirtualContinueWatchingSection(
+                Cache, tracker,
+                new HomeSectionDefinition { Id = "Mediarow_ContinueWatching", DisplayTitle = "Continue Watching", Enabled = true, Limit = 20 }));
+            return manager;
+        }
+
+        public MediarowHomeController CreateHomeController(User? caller, VirtualResumeTracker tracker, HomeSectionManager manager)
+        {
+            var store = new UserPreferenceStore(Root, NullLogger<UserPreferenceStore>.Instance);
+            var preferences = new UserPreferenceFilter(store, new EmptyWatchedLookup());
+            var bootstrapper = new HomeSectionBootstrapper(manager, null!, Cache, tracker, NullLogger<HomeSectionBootstrapper>.Instance);
+            var principal = caller == null
+                ? new ClaimsPrincipal(new ClaimsIdentity())
+                : new ClaimsPrincipal(new ClaimsIdentity([new Claim(UserPermissionGuard.UserIdClaim, caller.Id.ToString())], "test"));
+            return new MediarowHomeController(
+                manager, store, preferences, bootstrapper, Guard(), Cache, tracker, null!,
+                Library, Users, UserData, persistenceService: null)
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext { User = principal }
+                }
+            };
+        }
+
+        public ActionExecutingContext ActionContext(User caller, string controller, string action, Dictionary<string, object?> args)
+        {
+            var principal = new ClaimsPrincipal(new ClaimsIdentity([new Claim(UserPermissionGuard.UserIdClaim, caller.Id.ToString())], "test"));
+            return new ActionExecutingContext(
+                new ActionContext(
+                    new DefaultHttpContext { User = principal },
+                    new RouteData(),
+                    new ControllerActionDescriptor { ControllerName = controller, ActionName = action }),
+                [], args, new object());
+        }
+
+        public void Dispose()
+        {
+            typeof(MediarowPlugin).GetProperty(nameof(MediarowPlugin.Instance))!.SetValue(null, _original);
+            Memory.Dispose();
+            if (Directory.Exists(Root)) Directory.Delete(Root, true);
+        }
+
+        private sealed class EmptyWatchedLookup : IWatchedTitleLookup
+        {
+            public IReadOnlySet<Guid> GetWatchedItemIds(Guid userId, IReadOnlyList<BaseItemDto> items) => new HashSet<Guid>();
+        }
+    }
+
+    public class Proxy<T> : DispatchProxy where T : class
+    {
+        private Func<MethodInfo, object?[]?, object?> _invoke = null!;
+        public static T Create(Func<MethodInfo, object?[]?, object?> invoke)
+        {
+            var value = Create<T, Proxy<T>>();
+            ((Proxy<T>)(object)value)._invoke = invoke;
+            return value;
+        }
+        protected override object? Invoke(MethodInfo? method, object?[]? args) => _invoke(method!, args);
+    }
+}

@@ -188,6 +188,9 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets the total AIOStreams addon lookup budget in milliseconds, including the response body and any retry.</summary>
     public int AioStreamsLookupTimeoutMs { get; set; } = 8000;
 
+    /// <summary>Gets or sets the bounded wait in milliseconds for cold movie details stream resolution on first open (0 disables waiting).</summary>
+    public int AioStreamsDetailsLookupTimeoutMs { get; set; } = 2000;
+
     /// <summary>Gets or sets the selected file's probe timeout in milliseconds.</summary>
     public int AioStreamsProbeTimeoutMs { get; set; } = 10000;
 

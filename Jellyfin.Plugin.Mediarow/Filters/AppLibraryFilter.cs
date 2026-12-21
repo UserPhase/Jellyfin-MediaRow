@@ -239,7 +239,7 @@ public sealed class AppLibraryFilter : IAsyncActionFilter, IOrderedFilter
 
         BaseItemDto[] matches = Sort(query, Get<ItemSortBy[]>(arguments, "sortBy"), Get<SortOrder[]>(arguments, "sortOrder")).ToArray();
         int? limit = Get<int?>(arguments, "limit");
-        BaseItemDto[] page = matches.Skip(startIndex).Take(limit is > 0 ? limit.Value : int.MaxValue).ToArray();
+        BaseItemDto[] page = matches.Skip(startIndex).Take(limit is >= 0 ? limit.Value : int.MaxValue).ToArray();
         return new QueryResult<BaseItemDto>(startIndex, matches.Length, page);
     }
 

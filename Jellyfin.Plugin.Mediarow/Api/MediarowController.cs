@@ -456,7 +456,9 @@ public class MediarowController : ControllerBase
             var resolved = await _playbackResolver.ResolveAsync(
                 PrivateCopy(item),
                 cancellationToken,
-                alreadyEnriched: _searchResultFactory != null).ConfigureAwait(false);
+                alreadyEnriched: _searchResultFactory != null,
+                knownExisting: existing,
+                existingChecked: true).ConfigureAwait(false);
             // Policies can change during preparation, and an existing native match may belong to a hidden library.
             var current = _guard.Resolve(User, session.UserId);
             if (!current.Succeeded || !_guard.CanView(current.Context!, _itemCache.GetItem(itemId) ?? item) ||
@@ -609,8 +611,22 @@ public class MediarowController : ControllerBase
 
     private static BaseItemDto PrivateCopy(BaseItemDto item)
     {
-        var copy = JsonSerializer.Deserialize<BaseItemDto>(JsonSerializer.Serialize(item))!;
-        copy.UserData = null;
+        var copy = VirtualItemProjection.WithoutUserData(item);
+        if (item.ProviderIds != null)
+        {
+            copy.ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (item.Genres != null)
+        {
+            copy.Genres = item.Genres.ToArray();
+        }
+
+        if (item.Tags != null)
+        {
+            copy.Tags = item.Tags.ToArray();
+        }
+
         return copy;
     }
 

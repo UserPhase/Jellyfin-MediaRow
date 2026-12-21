@@ -68,7 +68,10 @@ public class PersistenceService
     /// Persist a movie as a .strm file.
     /// </summary>
     /// <returns>The path to the created folder, or null if already exists or failed.</returns>
-    public async Task<string?> PersistMovieAsync(BaseItemDto movie, CancellationToken cancellationToken = default)
+    public Task<string?> PersistMovieAsync(BaseItemDto movie, CancellationToken cancellationToken = default) =>
+        PersistMovieAsync(movie, skipExistingCheck: false, cancellationToken);
+
+    internal async Task<string?> PersistMovieAsync(BaseItemDto movie, bool skipExistingCheck, CancellationToken cancellationToken = default)
     {
         using var activity = TrackUse(GetMovieFilePath(movie));
         if (movie.Type != BaseItemKind.Movie)
@@ -81,7 +84,7 @@ public class PersistenceService
         var imdbId = movie.ProviderIds?.GetValueOrDefault("Imdb");
         var tmdbId = movie.ProviderIds?.GetValueOrDefault("Tmdb");
 
-        if (FindExistingLibraryItem(movie) != null)
+        if (!skipExistingCheck && FindExistingLibraryItem(movie) != null)
         {
             _logger.LogDebug("[PersistenceService] Movie already exists in library: {Name} (IMDB: {ImdbId})", movie.Name, imdbId);
             return null;
@@ -132,7 +135,10 @@ public class PersistenceService
     /// Persist a TV series with all its episodes as .strm files.
     /// </summary>
     /// <returns>The path to the created folder, or null if already exists or failed.</returns>
-    public async Task<string?> PersistSeriesAsync(BaseItemDto series, CancellationToken cancellationToken = default)
+    public Task<string?> PersistSeriesAsync(BaseItemDto series, CancellationToken cancellationToken = default) =>
+        PersistSeriesAsync(series, skipExistingCheck: false, cancellationToken);
+
+    internal async Task<string?> PersistSeriesAsync(BaseItemDto series, bool skipExistingCheck, CancellationToken cancellationToken = default)
     {
         using var activity = TrackUse(GetSeriesFolderPath(series));
         if (series.Type != BaseItemKind.Series)
@@ -145,7 +151,7 @@ public class PersistenceService
         var imdbId = series.ProviderIds?.GetValueOrDefault("Imdb");
         var tvdbId = series.ProviderIds?.GetValueOrDefault("Tvdb");
 
-        if (FindExistingLibraryItem(series) != null)
+        if (!skipExistingCheck && FindExistingLibraryItem(series) != null)
         {
             _logger.LogDebug("[PersistenceService] Series already exists in library: {Name} (IMDB: {ImdbId})", series.Name, imdbId);
             return null;
@@ -202,6 +208,13 @@ public class PersistenceService
             .GroupBy(e => e.ParentIndexNumber!.Value)
             .OrderBy(g => g.Key);
 
+        var seriesTitle = SanitizeFileName(series.Name ?? "Unknown", MaxTitleNameLength);
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = 4,
+            CancellationToken = cancellationToken
+        };
+
         var persistedCount = 0;
         foreach (var seasonGroup in episodesBySeason)
         {
@@ -216,7 +229,7 @@ public class PersistenceService
             Directory.CreateDirectory(seasonPath);
             await WriteSeasonMetadataAsync(seasonPath, seasonNumber, cancellationToken, parentDirectoryValidated: true);
 
-            foreach (var episode in seasonGroup.OrderBy(e => e.IndexNumber))
+            await Parallel.ForEachAsync(seasonGroup.OrderBy(e => e.IndexNumber), parallelOptions, async (episode, ct) =>
             {
                 await PersistEpisodeAsync(
                     episode,
@@ -226,10 +239,11 @@ public class PersistenceService
                     seasonNumber,
                     seriesIdForUrl!,
                     isAnime,
-                    cancellationToken,
-                    parentDirectoryValidated: true);
-                persistedCount++;
-            }
+                    ct,
+                    parentDirectoryValidated: true,
+                    sanitizedSeriesTitle: seriesTitle).ConfigureAwait(false);
+                Interlocked.Increment(ref persistedCount);
+            }).ConfigureAwait(false);
         }
 
         _logger.LogInformation("[PersistenceService] Created series with {Count} episodes: {Path}",
@@ -430,7 +444,7 @@ public class PersistenceService
                 {
                     ParentId = series.Id, IncludeItemTypes = [BaseItemKind.Season]
                 }).Items
-                .Select(season => _libraryManager.GetItemById(season.Id)).OfType<Season>()
+                .OfType<Season>()
                 .OrderBy(season => season.IndexNumber is null or 0 ? int.MaxValue : season.IndexNumber)
                 .ToList();
 
@@ -443,10 +457,11 @@ public class PersistenceService
                 await _libraryManager.UpdateItemAsync(parent, parent.GetParent(), ItemUpdateType.None, CancellationToken.None).ConfigureAwait(false);
             }
 
+            var catalogEpisodeIndex = IndexCatalogEpisodes(catalogEpisodes);
             var created = 0;
             foreach (var season in seasons)
             {
-                created += CreateSeasonEpisodes(series, season, catalogEpisodes);
+                created += CreateSeasonEpisodes(series, season, catalogEpisodeIndex);
             }
 
             var refreshLease = TrackUse(seriesPath);
@@ -492,12 +507,31 @@ public class PersistenceService
         }
     }
 
+    private static Dictionary<(int Season, int Episode), BaseItemDto>? IndexCatalogEpisodes(IReadOnlyList<BaseItemDto>? catalogEpisodes)
+    {
+        if (catalogEpisodes == null || catalogEpisodes.Count == 0)
+        {
+            return null;
+        }
+
+        var index = new Dictionary<(int Season, int Episode), BaseItemDto>(catalogEpisodes.Count);
+        foreach (var candidate in catalogEpisodes)
+        {
+            if (candidate.ParentIndexNumber is int seasonNumber && candidate.IndexNumber is int episodeNumber)
+            {
+                index.TryAdd((seasonNumber, episodeNumber), candidate);
+            }
+        }
+
+        return index;
+    }
+
     /// <summary>
     /// Creates a season's episodes with season/episode numbers, series and season links and catalog metadata already
     /// set. Saved without numbers, episodes sort before S1E1 and briefly become "Next Up"; saved without a series link,
     /// they are missing from the show.
     /// </summary>
-    private int CreateSeasonEpisodes(Series series, Season season, IReadOnlyList<BaseItemDto>? catalogEpisodes)
+    private int CreateSeasonEpisodes(Series series, Season season, Dictionary<(int Season, int Episode), BaseItemDto>? catalogEpisodeIndex)
     {
         var directoryService = new DirectoryService(_fileSystem!);
         var existing = _libraryManager.GetItemsResult(new InternalItemsQuery
@@ -521,9 +555,10 @@ public class PersistenceService
             episode.SeasonName = season.Name;
             // Episode lists group by this key; left empty, all new episodes collapse into one entry.
             episode.PresentationUniqueKey = episode.CreatePresentationUniqueKey();
-            var metadata = catalogEpisodes?.FirstOrDefault(candidate =>
-                candidate.ParentIndexNumber == episode.ParentIndexNumber && candidate.IndexNumber == episode.IndexNumber);
-            if (metadata != null)
+            if (catalogEpisodeIndex != null &&
+                episode.ParentIndexNumber is int seasonNumber &&
+                episode.IndexNumber is int episodeNumber &&
+                catalogEpisodeIndex.TryGetValue((seasonNumber, episodeNumber), out var metadata))
             {
                 ApplyCatalogFields(episode, metadata);
             }
@@ -758,10 +793,11 @@ public class PersistenceService
         string seriesIdForUrl,
         bool isAnime,
         CancellationToken cancellationToken,
-        bool parentDirectoryValidated = false)
+        bool parentDirectoryValidated = false,
+        string? sanitizedSeriesTitle = null)
     {
         var episodeNumber = episode.IndexNumber ?? 1;
-        var seriesTitle = SanitizeFileName(series.Name ?? "Unknown", MaxTitleNameLength);
+        var seriesTitle = sanitizedSeriesTitle ?? SanitizeFileName(series.Name ?? "Unknown", MaxTitleNameLength);
         var episodeTitle = SanitizeFileName(episode.Name ?? $"Episode {episodeNumber}", MaxEpisodeNameLength);
 
         // Format: "Series Name - S01E01 - Episode Title.strm"
@@ -887,6 +923,7 @@ public class PersistenceService
         }
 
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var moved = false;
         try
         {
             await File.WriteAllTextAsync(temporary, content, cancellationToken);
@@ -899,10 +936,11 @@ public class PersistenceService
                 EnsureNoReparsePointOnPath(path);
             }
             File.Move(temporary, path, overwrite: true);
+            moved = true;
         }
         finally
         {
-            if (File.Exists(temporary)) File.Delete(temporary);
+            if (!moved && File.Exists(temporary)) File.Delete(temporary);
         }
     }
 
@@ -1329,6 +1367,7 @@ public class PersistenceService
         var writeRoot = TemporaryItemActivity.GetLibraryRoot(Config, seriesPath, series: true) ?? seriesPath;
         EnsureNoReparsePointOnPath(seriesPath, writeRoot);
         var isAnime = MediarowService.IsAnime(series);
+        var seriesTitle = SanitizeFileName(series.Name ?? "Unknown", MaxTitleNameLength);
         var written = new List<(int Season, int Episode)>(newEpisodes.Count);
         var validatedSeasons = new HashSet<string>(
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -1345,7 +1384,7 @@ public class PersistenceService
                 Directory.CreateDirectory(seasonPath);
                 await WriteSeasonMetadataAsync(seasonPath, seasonNumber, cancellationToken, parentDirectoryValidated: true).ConfigureAwait(false);
             }
-            await PersistEpisodeAsync(episode, series, writeRoot, seasonPath, seasonNumber, seriesIdForUrl, isAnime, cancellationToken, parentDirectoryValidated: true).ConfigureAwait(false);
+            await PersistEpisodeAsync(episode, series, writeRoot, seasonPath, seasonNumber, seriesIdForUrl, isAnime, cancellationToken, parentDirectoryValidated: true, sanitizedSeriesTitle: seriesTitle).ConfigureAwait(false);
             written.Add((seasonNumber, episode.IndexNumber!.Value));
         }
 
@@ -1399,7 +1438,7 @@ public class PersistenceService
                 {
                     ParentId = series.Id, IncludeItemTypes = [BaseItemKind.Season]
                 }).Items
-                .Select(season => _libraryManager.GetItemById(season.Id)).OfType<Season>()
+                .OfType<Season>()
                 .ToList();
 
             var relocked = new List<Season>();
@@ -1411,12 +1450,13 @@ public class PersistenceService
                 relocked.Add(season);
             }
 
+            var catalogEpisodeIndex = IndexCatalogEpisodes(catalogEpisodes);
             var created = 0;
             var affected = new List<Season>();
             foreach (var season in seasons)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var count = CreateSeasonEpisodes(series, season, catalogEpisodes);
+                var count = CreateSeasonEpisodes(series, season, catalogEpisodeIndex);
                 if (count > 0)
                 {
                     created += count;

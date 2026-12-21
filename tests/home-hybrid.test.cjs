@@ -408,3 +408,25 @@ test('attribute selector escaping handles quotes, brackets, and backslashes safe
     assert.ok(selectors.includes('[data-mediarow-item="bad\\"id\\\\]"]'));
     assert.ok(selectors.includes('.mediarowSeeAllCard[data-mediarow-item="bad\\"id\\\\]"]'));
 });
+
+test('disabled Home rows (HomeRowsEnabled: false) skips mounting chrome and stops subsequent polls', async () => {
+    const harness = createLoadHarness();
+    let sectionsCalls = 0;
+    harness.api.getJSON = url => {
+        if (url.startsWith('Mediarow/Home/Sections?')) {
+            sectionsCalls++;
+            return Promise.resolve({ Items: [], ContentCategories: ['Movies', 'Series'], HomeRowsEnabled: false });
+        }
+        throw new Error('Unexpected section fetch when HomeRowsEnabled is false: ' + url);
+    };
+
+    await harness.load();
+    assert.equal(sectionsCalls, 1);
+    assert.equal(harness.root(), undefined);
+    assert.equal(harness.pending.length, 0);
+
+    // Subsequent retries/observer ticks must not re-poll Mediarow/Home/Sections.
+    await harness.load();
+    assert.equal(sectionsCalls, 1);
+    assert.equal(harness.root(), undefined);
+});

@@ -84,7 +84,7 @@ public class DynamicItemEndpointsFilter : IAsyncActionFilter, IOrderedFilter
         // Return appropriate empty response based on the action
         context.Result = actionName switch
         {
-            "GetSimilarItems" => new OkObjectResult(new QueryResult<BaseItemDto>
+            "GetSimilarItems" or "GetIntros" => new OkObjectResult(new QueryResult<BaseItemDto>
             {
                 Items = Array.Empty<BaseItemDto>(),
                 TotalRecordCount = 0
@@ -99,7 +99,7 @@ public class DynamicItemEndpointsFilter : IAsyncActionFilter, IOrderedFilter
             {
                 Items = Array.Empty<BaseItemDto>()
             }),
-            "GetSpecialFeatures" or "GetLocalTrailers" or "GetIntros" => new OkObjectResult(Array.Empty<BaseItemDto>()),
+            "GetSpecialFeatures" or "GetLocalTrailers" => new OkObjectResult(Array.Empty<BaseItemDto>()),
             _ => new OkObjectResult(new { })
         };
     }

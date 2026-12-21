@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -51,6 +52,11 @@ public static class OutboundHttpSecurity
         MediarowPlugin.Instance?.Configuration.AllowLoopbackOutboundForTesting == true ||
         string.Equals(Environment.GetEnvironmentVariable("MEDIAROW_ALLOW_LOOPBACK_OUTBOUND"), "1", StringComparison.Ordinal);
 
+    private sealed record ParsedTrustedList(string Raw, (string Host, int? Port)[] Entries);
+
+    private static ParsedTrustedList? _cachedConfigTrustedList;
+    private static ParsedTrustedList? _cachedEnvTrustedList;
+
     public static bool IsTrustedPrivateHost(string? host, int? port = null)
     {
         if (string.IsNullOrWhiteSpace(host))
@@ -63,8 +69,8 @@ public static class OutboundHttpSecurity
 
         var configuredAllowlist = config?.TrustedStreamProxyHosts;
         var envAllowlist = Environment.GetEnvironmentVariable("MEDIAROW_TRUSTED_STREAM_PROXY_HOSTS");
-        if (MatchesTrustedList(configuredAllowlist, normalizedHost, port) ||
-            MatchesTrustedList(envAllowlist, normalizedHost, port))
+        if (MatchesTrustedList(configuredAllowlist, ref _cachedConfigTrustedList, normalizedHost, port) ||
+            MatchesTrustedList(envAllowlist, ref _cachedEnvTrustedList, normalizedHost, port))
         {
             return true;
         }
@@ -84,17 +90,32 @@ public static class OutboundHttpSecurity
         return false;
     }
 
-    private static bool MatchesTrustedList(string? rawList, string normalizedHost, int? port)
+    private static bool MatchesTrustedList(string? rawList, ref ParsedTrustedList? cacheSlot, string normalizedHost, int? port)
     {
         if (string.IsNullOrWhiteSpace(rawList))
         {
             return false;
         }
 
-        foreach (var rawEntry in rawList.Split([',', ';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        var parsed = Volatile.Read(ref cacheSlot);
+        if (parsed == null || !string.Equals(parsed.Raw, rawList, StringComparison.Ordinal))
         {
-            if (TryParseTrustedEntry(rawEntry, out var entryHost, out var entryPort) &&
-                string.Equals(entryHost, normalizedHost, StringComparison.OrdinalIgnoreCase) &&
+            var entries = new List<(string Host, int? Port)>();
+            foreach (var rawEntry in rawList.Split([',', ';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (TryParseTrustedEntry(rawEntry, out var entryHost, out var entryPort))
+                {
+                    entries.Add((entryHost, entryPort));
+                }
+            }
+
+            parsed = new ParsedTrustedList(rawList, entries.ToArray());
+            Volatile.Write(ref cacheSlot, parsed);
+        }
+
+        foreach (var (entryHost, entryPort) in parsed.Entries)
+        {
+            if (string.Equals(entryHost, normalizedHost, StringComparison.OrdinalIgnoreCase) &&
                 (!entryPort.HasValue || !port.HasValue || entryPort.Value == port.Value))
             {
                 return true;
@@ -216,19 +237,23 @@ public static class OutboundHttpSecurity
             return false;
         }
 
-        var allowLoopback = allowLoopbackOverride ?? AllowLoopbackOutbound();
-        var trustedPrivate = IsTrustedPrivateHost(host, candidate.Port);
-        if (!allowLoopback && !trustedPrivate &&
-            (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-             host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)))
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            var allowLoopback = allowLoopbackOverride ?? AllowLoopbackOutbound();
+            if (!allowLoopback && !IsTrustedPrivateHost(host, candidate.Port))
+            {
+                return false;
+            }
         }
-
-        if (IPAddress.TryParse(host, out var ip) &&
-            IsBlockedAddress(ip, allowLoopback: allowLoopback || trustedPrivate, allowPrivate: trustedPrivate))
+        else if (IPAddress.TryParse(host, out var ip))
         {
-            return false;
+            var allowLoopback = allowLoopbackOverride ?? AllowLoopbackOutbound();
+            var trustedPrivate = IsTrustedPrivateHost(host, candidate.Port);
+            if (IsBlockedAddress(ip, allowLoopback: allowLoopback || trustedPrivate, allowPrivate: trustedPrivate))
+            {
+                return false;
+            }
         }
 
         uri = candidate;
@@ -377,9 +402,15 @@ public static class OutboundHttpSecurity
         Func<Uri, bool, HttpRequestMessage> createRequest,
         TimeSpan headerTimeout,
         CancellationToken cancellationToken,
-        bool? allowLoopbackOverride = null)
+        bool? allowLoopbackOverride = null,
+        bool skipInitialValidation = false)
     {
-        if (!TryValidateUri(initialUri, out var currentUri, allowLoopbackOverride))
+        Uri currentUri;
+        if (skipInitialValidation)
+        {
+            currentUri = initialUri;
+        }
+        else if (!TryValidateUri(initialUri, out currentUri, allowLoopbackOverride))
         {
             throw PolicyRejected("The outbound URL is invalid or targets a blocked address.");
         }
@@ -427,6 +458,33 @@ public static class OutboundHttpSecurity
         TimeSpan readTimeout,
         CancellationToken cancellationToken)
     {
+        using var buffer = await ReadBoundedBufferAsync(content, maxBytes, readTimeout, cancellationToken).ConfigureAwait(false);
+        if (buffer.TryGetBuffer(out var segment) && segment.Offset == 0 && segment.Array != null && segment.Count == segment.Array.Length)
+        {
+            return segment.Array;
+        }
+
+        return buffer.ToArray();
+    }
+
+    public static async Task<string> ReadBoundedStringAsync(
+        HttpContent content,
+        int maxBytes,
+        TimeSpan readTimeout,
+        CancellationToken cancellationToken)
+    {
+        using var buffer = await ReadBoundedBufferAsync(content, maxBytes, readTimeout, cancellationToken).ConfigureAwait(false);
+        return buffer.TryGetBuffer(out var segment)
+            ? Encoding.UTF8.GetString(segment.AsSpan())
+            : Encoding.UTF8.GetString(buffer.ToArray());
+    }
+
+    private static async Task<MemoryStream> ReadBoundedBufferAsync(
+        HttpContent content,
+        int maxBytes,
+        TimeSpan readTimeout,
+        CancellationToken cancellationToken)
+    {
         if (content.Headers.ContentLength is long declared && declared > maxBytes)
         {
             throw new InvalidOperationException($"Upstream response exceeded the maximum allowed size of {maxBytes} bytes.");
@@ -434,17 +492,18 @@ public static class OutboundHttpSecurity
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(readTimeout);
+        var initialCapacity = content.Headers.ContentLength is long declaredLength && declaredLength > 0
+            ? (int)Math.Min(declaredLength, Math.Min(maxBytes, 256 * 1024))
+            : 4096;
+        var buffer = new MemoryStream(initialCapacity);
+        var chunk = ArrayPool<byte>.Shared.Rent(16384);
         try
         {
             await using var stream = await content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
-            using var buffer = new MemoryStream(content.Headers.ContentLength is > 0 and <= 65536
-                ? (int)content.Headers.ContentLength.Value
-                : 4096);
-            var chunk = new byte[16384];
             long total = 0;
             while (true)
             {
-                int read = await stream.ReadAsync(chunk, timeoutCts.Token).ConfigureAwait(false);
+                int read = await stream.ReadAsync(chunk.AsMemory(0, 16384), timeoutCts.Token).ConfigureAwait(false);
                 if (read == 0)
                 {
                     break;
@@ -459,22 +518,22 @@ public static class OutboundHttpSecurity
                 buffer.Write(chunk, 0, read);
             }
 
-            return buffer.ToArray();
+            return buffer;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
         {
+            buffer.Dispose();
             throw new HttpRequestException("Timed out while reading upstream response body.", null, HttpStatusCode.GatewayTimeout);
         }
-    }
-
-    public static async Task<string> ReadBoundedStringAsync(
-        HttpContent content,
-        int maxBytes,
-        TimeSpan readTimeout,
-        CancellationToken cancellationToken)
-    {
-        var bytes = await ReadBoundedBytesAsync(content, maxBytes, readTimeout, cancellationToken).ConfigureAwait(false);
-        return Encoding.UTF8.GetString(bytes);
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
     }
 
     private static bool IsRedirectStatus(HttpStatusCode status) => status is

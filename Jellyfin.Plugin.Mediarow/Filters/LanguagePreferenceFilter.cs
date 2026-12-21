@@ -52,7 +52,7 @@ public sealed class LanguagePreferenceFilter(
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
         PendingDecision? pending = null;
-        if (context.ActionDescriptor is ControllerActionDescriptor { ControllerName: "MediaInfo", ActionName: "GetPostedPlaybackInfo" } &&
+        if (context.ActionDescriptor is ControllerActionDescriptor { ControllerName: "MediaInfo", ActionName: "GetPlaybackInfo" or "GetPostedPlaybackInfo" } &&
             context.ActionArguments.TryGetValue("itemId", out var argument) && argument is Guid itemId)
         {
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -219,10 +219,12 @@ public sealed class LanguagePreferenceFilter(
         }
     }
 
-    // Query arguments take precedence over the request body, matching Jellyfin's MediaInfoController.
+    // Query arguments take precedence over the request body, matching Jellyfin's MediaInfoController,
+    // without letting an empty query string shadow a body value.
     private static T? Argument<T>(ActionExecutingContext context, object? body, string argument, string property)
     {
-        if (context.ActionArguments.TryGetValue(argument, out var value) && value is T typed)
+        if (context.ActionArguments.TryGetValue(argument, out var value) && value is T typed &&
+            (typed is not string text || !string.IsNullOrWhiteSpace(text)))
         {
             return typed;
         }

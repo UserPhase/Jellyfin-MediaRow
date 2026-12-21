@@ -22,7 +22,12 @@ public sealed class PlaybackItemResolver(
 
     internal TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
 
-    public async Task<BaseItem?> ResolveAsync(BaseItemDto item, CancellationToken cancellationToken, bool alreadyEnriched = false)
+    public async Task<BaseItem?> ResolveAsync(
+        BaseItemDto item,
+        CancellationToken cancellationToken,
+        bool alreadyEnriched = false,
+        BaseItem? knownExisting = null,
+        bool existingChecked = false)
     {
         if (item.Type is not (BaseItemKind.Movie or BaseItemKind.Series))
         {
@@ -30,7 +35,7 @@ public sealed class PlaybackItemResolver(
         }
 
         var resolveStarted = Stopwatch.GetTimestamp();
-        var existing = persistence.FindExistingLibraryItem(item);
+        var existing = existingChecked ? knownExisting : persistence.FindExistingLibraryItem(item);
         if (existing != null)
         {
             var ready = GetReadyExistingItem(existing, item);
@@ -156,8 +161,8 @@ public sealed class PlaybackItemResolver(
 
             var enriched = Stopwatch.GetTimestamp();
             var created = item.Type == BaseItemKind.Movie
-                ? await persistence.PersistMovieAsync(item, CancellationToken.None).ConfigureAwait(false)
-                : await persistence.PersistSeriesAsync(item, CancellationToken.None).ConfigureAwait(false);
+                ? await persistence.PersistMovieAsync(item, skipExistingCheck: true, CancellationToken.None).ConfigureAwait(false)
+                : await persistence.PersistSeriesAsync(item, skipExistingCheck: true, CancellationToken.None).ConfigureAwait(false);
             if (created == null)
             {
                 return persistence.FindExistingLibraryItem(item)

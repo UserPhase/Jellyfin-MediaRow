@@ -398,24 +398,39 @@
 
         if (dismissible) {
             // Kept out of the tab order so remote/arrow navigation still moves card by card; Delete on a focused card does the same.
+            var isContinueWatchingRemove = dismissible === 'continueWatching';
             var dismiss = document.createElement('button');
             dismiss.type = 'button';
             dismiss.className = 'mediarowDismiss';
             dismiss.tabIndex = -1;
-            dismiss.title = 'Not interested';
-            dismiss.setAttribute('aria-label', 'Not interested in ' + (item.Name || 'this title'));
+            if (isContinueWatchingRemove) {
+                dismiss.setAttribute('data-mediarow-action', 'remove-continue-watching');
+                dismiss.title = 'Remove from Continue Watching';
+                dismiss.setAttribute('aria-label', 'Remove ' + (item.Name || 'this title') + ' from Continue Watching');
+            } else {
+                dismiss.title = 'Not interested';
+                dismiss.setAttribute('aria-label', 'Not interested in ' + (item.Name || 'this title'));
+            }
             dismiss.textContent = '\u00d7';
             dismiss.addEventListener('click', function (event) {
                 event.preventDefault();
                 event.stopPropagation();
-                dismissTitle(apiClient, item);
+                if (isContinueWatchingRemove) {
+                    removeFromContinueWatching(apiClient, item);
+                } else {
+                    dismissTitle(apiClient, item);
+                }
             });
             card.appendChild(dismiss);
             card.setAttribute('aria-keyshortcuts', 'Delete');
             card.addEventListener('keydown', function (event) {
                 if (event.key === 'Delete' || event.keyCode === 46) {
                     event.preventDefault();
-                    dismissTitle(apiClient, item);
+                    if (isContinueWatchingRemove) {
+                        removeFromContinueWatching(apiClient, item);
+                    } else {
+                        dismissTitle(apiClient, item);
+                    }
                 }
             });
         }
@@ -449,6 +464,42 @@
         });
         Array.prototype.slice.call(document.querySelectorAll('.mediarowSeeAllCard[data-mediarow-item="' + safeId + '"]')).forEach(function (card) {
             card.parentNode.removeChild(card);
+        });
+    }
+
+    function continueWatchingUrl(apiClient, itemId) {
+        return apiClient.getUrl('Mediarow/Home/ContinueWatching/' + encodeURIComponent(itemId) + '?userId=' + encodeURIComponent(getUserId(apiClient)));
+    }
+
+    // Removes a title only from the Continue Watching row without hiding it from discovery rows.
+    function removeFromContinueWatchingRow(apiClient, itemId) {
+        var safeId = escapeAttrSelector(itemId);
+        Array.prototype.slice.call(document.querySelectorAll('.mediarowHomeRow[data-mediarow-section="Mediarow_ContinueWatching"]')).forEach(function (row) {
+            if (!row.mediarowSection || !row.querySelector('[data-mediarow-item="' + safeId + '"]')) {
+                return;
+            }
+            var remaining = (row.mediarowItems || []).filter(function (item) { return item.Id !== itemId; });
+            var replacement = createRow(apiClient, row.mediarowSection, { Items: remaining });
+            if (replacement) {
+                row.parentNode.replaceChild(replacement, row);
+            } else {
+                row.parentNode.removeChild(row);
+            }
+        });
+    }
+
+    function removeFromContinueWatching(apiClient, item) {
+        var name = item.Name || 'This title';
+        var url = continueWatchingUrl(apiClient, item.Id);
+        removeFromContinueWatchingRow(apiClient, item.Id);
+        showToast('Removed ' + name + ' from Continue Watching.');
+        return Promise.resolve(sendJson(apiClient, 'DELETE', url)).then(function () {
+            return true;
+        }, function (error) {
+            console.warn('Mediarow could not remove from Continue Watching', error);
+            showToast('Could not remove ' + name + ' from Continue Watching. Try again.');
+            refreshHome();
+            return false;
         });
     }
 
@@ -1119,7 +1170,7 @@
         items.className = 'mediarowHomeRowItems';
         items.setAttribute('role', 'group');
         items.setAttribute('aria-label', section.DisplayTitle + ' carousel. Drag, swipe or use the arrow keys to browse.');
-        var dismissible = section.Id !== 'Mediarow_ContinueWatching';
+        var dismissible = section.Id === 'Mediarow_ContinueWatching' ? 'continueWatching' : 'dismiss';
         (result.Items || []).forEach(function (item, index) {
             items.appendChild(createCard(apiClient, item, index, dismissible));
         });
@@ -1163,7 +1214,7 @@
 
     function loadRows() {
         var apiClient = getApiClient();
-        if (!/^#\/home(?:[?]|$)/.test(window.location.hash) ||
+        if (homeRowsDisabled || !/^#\/home(?:[?]|$)/.test(window.location.hash) ||
             !apiClient || !apiClient.getJSON || isLoading || document.querySelector('[data-mediarow-home="true"]')) {
             return Promise.resolve();
         }
@@ -1207,6 +1258,18 @@
 
         return Promise.resolve(apiClient.getJSON(apiClient.getUrl('Mediarow/Home/Sections?userId=' + encodeURIComponent(userId))))
             .then(function (sectionsResponse) {
+                if (sectionsResponse && sectionsResponse.HomeRowsEnabled === false) {
+                    homeRowsDisabled = true;
+                    if (retryTimer && typeof clearInterval === 'function') {
+                        clearInterval(retryTimer);
+                        retryTimer = null;
+                    }
+                    if (homeObserver) {
+                        homeObserver.disconnect();
+                        homeObserver = null;
+                    }
+                    return null;
+                }
                 var categories = (sectionsResponse.ContentCategories || []).filter(function (category) {
                     return contains(['Movies', 'Series', 'Anime'], category);
                 });
@@ -1304,6 +1367,10 @@
     function findHomeContainer() {
         return document.querySelector('.sections') || document.querySelector('.homeSections') || document.querySelector('.homePage');
     }
+
+    var homeRowsDisabled = false;
+    var retryTimer = null;
+    var homeObserver = null;
 
     var NEXT_EPISODE_COUNTDOWN_SECONDS = 10;
     // Jellyfin's own prompt opens at most 40 seconds before the end; earlier means the credits started.
@@ -1411,20 +1478,28 @@
     }
 
     var attempts = 0;
-    var retryTimer = setInterval(function () {
+    retryTimer = setInterval(function () {
         attempts++;
         loadRows();
-        if (document.querySelector('[data-mediarow-home="true"]') || attempts >= 30) {
+        if (homeRowsDisabled || document.querySelector('[data-mediarow-home="true"]') || attempts >= 30) {
             clearInterval(retryTimer);
+            retryTimer = null;
         }
     }, 1000);
 
     if (window.MutationObserver) {
-        var observer = new MutationObserver(function () {
+        homeObserver = new MutationObserver(function () {
+            if (homeRowsDisabled) {
+                if (homeObserver) {
+                    homeObserver.disconnect();
+                    homeObserver = null;
+                }
+                return;
+            }
             moveRecentlyAddedBelow(document.querySelector('[data-mediarow-home="true"]'));
             loadRows();
         });
-        observer.observe(document.documentElement, { childList: true, subtree: true });
+        homeObserver.observe(document.documentElement, { childList: true, subtree: true });
     }
     window.addEventListener('hashchange', function () {
         loadVersion++;
