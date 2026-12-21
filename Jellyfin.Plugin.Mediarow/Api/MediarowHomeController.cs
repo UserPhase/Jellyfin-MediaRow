@@ -70,6 +70,11 @@ public sealed class MediarowHomeController : ControllerBase
     [HttpGet("mediarow-home.js")]
     public IActionResult GetHomeScript()
     {
+        if (Response != null)
+        {
+            Response.Headers.CacheControl = "no-cache";
+        }
+
         return GetEmbeddedAsset("mediarow-home.js", "application/javascript");
     }
 
@@ -77,6 +82,11 @@ public sealed class MediarowHomeController : ControllerBase
     [HttpGet("mediarow-home.css")]
     public IActionResult GetHomeStyles()
     {
+        if (Response != null)
+        {
+            Response.Headers.CacheControl = "no-cache";
+        }
+
         string css = ReadEmbeddedText("mediarow-home.css") ?? string.Empty;
         if (MediarowPlugin.Instance?.Configuration.NetflixStylePlayerButtons ?? true)
         {
@@ -345,6 +355,70 @@ public sealed class MediarowHomeController : ControllerBase
         }
 
         _resumeTracker.DismissResumeItems(targetUserId, itemId, identity, relatedIds);
+        return NoContent();
+    }
+
+    /// <summary>
+    /// Hides a series/episode from the resolved user's global Next Up row (auto-restored when played again)
+    /// without altering Played/favorite state or affecting other users.
+    /// </summary>
+    [HttpDelete("NextUp/{itemId:guid}")]
+    public IActionResult RemoveFromNextUp(
+        [FromRoute] Guid itemId,
+        [FromQuery] Guid userId = default,
+        CancellationToken cancellationToken = default)
+    {
+        if (itemId == Guid.Empty)
+        {
+            return BadRequest(new { Error = "Item id is required." });
+        }
+
+        UserAccessResult access = _guard.Resolve(User, userId);
+        if (!access.Succeeded)
+        {
+            return Deny(access.Failure);
+        }
+
+        UserSessionContext session = access.Context!;
+        Guid targetUserId = session.UserId;
+        User? targetUser = _userManager?.GetUserById(targetUserId);
+
+        BaseItem? directNative = _libraryManager?.GetItemById(itemId);
+        if (directNative != null && !CanViewNative(session, directNative))
+        {
+            return NoContent();
+        }
+
+        var hiddenIds = new HashSet<Guid> { itemId };
+        if (directNative != null)
+        {
+            if (directNative is Episode nativeEpisode)
+            {
+                if (nativeEpisode.SeriesId != Guid.Empty)
+                {
+                    hiddenIds.Add(nativeEpisode.SeriesId);
+                }
+
+                ClearNativeResumePosition(targetUser, nativeEpisode, cancellationToken);
+                BaseItemDto epIdentity = VirtualPlaybackProgressFilter.BuildNativeIdentity(nativeEpisode, _libraryManager);
+                _resumeTracker.DismissResumeItems(targetUserId, nativeEpisode.Id, epIdentity, [nativeEpisode.Id]);
+            }
+            else if (directNative is Series nativeSeries)
+            {
+                hiddenIds.Add(nativeSeries.Id);
+            }
+        }
+        else
+        {
+            BaseItemDto? cached = _itemCache.GetItem(itemId);
+            if (cached != null && _guard.CanView(session, cached) &&
+                cached.SeriesId is Guid cachedSeriesId && cachedSeriesId != Guid.Empty)
+            {
+                hiddenIds.Add(cachedSeriesId);
+            }
+        }
+
+        _preferenceStore.HideNextUp(targetUserId, hiddenIds);
         return NoContent();
     }
 

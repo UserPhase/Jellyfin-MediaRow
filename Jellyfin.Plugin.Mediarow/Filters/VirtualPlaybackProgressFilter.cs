@@ -30,18 +30,21 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
     private readonly IUserManager? _users;
     private readonly IUserDataManager? _userData;
     private readonly IServerConfigurationManager? _configuration;
+    private readonly UserPreferenceStore? _preferenceStore;
 
     public VirtualPlaybackProgressFilter(
         DynamicItemCache itemCache,
         VirtualResumeTracker resumeTracker,
         ILogger<VirtualPlaybackProgressFilter> logger,
         UserPermissionGuard? guard = null, ILibraryManager? library = null, IUserManager? users = null,
-        IUserDataManager? userData = null, IServerConfigurationManager? configuration = null)
+        IUserDataManager? userData = null, IServerConfigurationManager? configuration = null,
+        UserPreferenceStore? preferenceStore = null)
     {
         _itemCache = itemCache;
         _resumeTracker = resumeTracker;
         _logger = logger;
         _guard = guard; _library = library; _users = users; _userData = userData; _configuration = configuration;
+        _preferenceStore = preferenceStore;
     }
 
     public int Order => 1;
@@ -89,15 +92,30 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
 
         if (isPlaybackStart)
         {
-            if (_resumeTracker.HasActiveDismissals(userId))
+            Guid startItemId = context.ActionArguments.Values.OfType<PlaybackProgressInfo>().FirstOrDefault()?.ItemId
+                ?? (context.ActionArguments.TryGetValue("itemId", out var startArg) && startArg is Guid parsedStartId ? parsedStartId : Guid.Empty);
+            if (startItemId != Guid.Empty)
             {
-                Guid startItemId = context.ActionArguments.Values.OfType<PlaybackProgressInfo>().FirstOrDefault()?.ItemId
-                    ?? (context.ActionArguments.TryGetValue("itemId", out var startArg) && startArg is Guid parsedStartId ? parsedStartId : Guid.Empty);
-                if (startItemId != Guid.Empty)
+                var startedNative = _library?.GetItemById(startItemId);
+                if (_resumeTracker.HasActiveDismissals(userId))
                 {
-                    var startedNative = _library?.GetItemById(startItemId);
                     var startedIdentity = startedNative == null ? _itemCache.GetItem(startItemId) : BuildNativeIdentity(startedNative, _library);
                     _resumeTracker.ClearDismissal(userId, startItemId, startedIdentity);
+                }
+
+                if (_preferenceStore != null)
+                {
+                    var unhideIds = new List<Guid> { startItemId };
+                    if (startedNative is Episode startedEpisode && startedEpisode.SeriesId != Guid.Empty)
+                    {
+                        unhideIds.Add(startedEpisode.SeriesId);
+                    }
+                    else if (startedNative == null && _itemCache.GetItem(startItemId)?.SeriesId is Guid cachedSeriesId && cachedSeriesId != Guid.Empty)
+                    {
+                        unhideIds.Add(cachedSeriesId);
+                    }
+
+                    _preferenceStore.UnhideNextUp(userId, unhideIds);
                 }
             }
             return;

@@ -34,6 +34,7 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
     private readonly PlaybackItemResolver? _playbackResolver;
     private readonly SearchResultFactory? _searchResultFactory;
     private readonly DynamicAioStreamsMediaSourceProvider? _nativeAioProvider;
+    private readonly UserPreferenceStore? _preferenceStore;
 
     public SeasonEpisodeFilter(
         DynamicItemCache itemCache,
@@ -46,7 +47,8 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
         ILogger<SeasonEpisodeFilter> logger,
         PlaybackItemResolver? playbackResolver = null,
         SearchResultFactory? searchResultFactory = null,
-        DynamicAioStreamsMediaSourceProvider? nativeAioProvider = null)
+        DynamicAioStreamsMediaSourceProvider? nativeAioProvider = null,
+        UserPreferenceStore? preferenceStore = null)
     {
         _guard = guard;
         _itemCache = itemCache;
@@ -59,6 +61,7 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
         _playbackResolver = playbackResolver;
         _searchResultFactory = searchResultFactory;
         _nativeAioProvider = nativeAioProvider;
+        _preferenceStore = preferenceStore;
     }
 
     private bool TryGetUser(ActionExecutingContext context, out User user)
@@ -408,17 +411,35 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
 
     private async Task HandleGlobalNextUp(ActionExecutingContext context, ActionExecutionDelegate next)
     {
-        if (IsResumableDisabled(context))
-        {
-            await next();
-            return;
-        }
-
         var executed = await next();
         if (executed.Exception != null ||
             executed.Result is not ObjectResult { Value: QueryResult<BaseItemDto> result } ||
             result.Items.Count == 0 ||
             !TryGetUser(context, out var user))
+        {
+            return;
+        }
+
+        if (_preferenceStore != null)
+        {
+            var hiddenNextUp = _preferenceStore.Get(user.Id).HiddenNextUpIds;
+            if (hiddenNextUp.Count > 0)
+            {
+                var hiddenSet = hiddenNextUp.ToHashSet();
+                var visible = result.Items
+                    .Where(item => !hiddenSet.Contains(item.Id) &&
+                        !(item.SeriesId is { } seriesId && seriesId != Guid.Empty && hiddenSet.Contains(seriesId)))
+                    .ToArray();
+                int removed = result.Items.Count - visible.Length;
+                if (removed > 0)
+                {
+                    result.Items = visible;
+                    result.TotalRecordCount = Math.Max(visible.Length, result.TotalRecordCount - removed);
+                }
+            }
+        }
+
+        if (result.Items.Count == 0 || IsResumableDisabled(context))
         {
             return;
         }

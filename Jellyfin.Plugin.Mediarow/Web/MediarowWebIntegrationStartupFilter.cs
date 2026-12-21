@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.IO.Compression;
 using System.Net;
@@ -13,8 +14,31 @@ namespace Jellyfin.Plugin.Mediarow.Web;
 /// </summary>
 public sealed class MediarowWebIntegrationStartupFilter : IStartupFilter
 {
-    private static readonly string AssetVersion =
-        typeof(MediarowWebIntegrationStartupFilter).Assembly.GetName().Version?.ToString() ?? "1";
+    private static readonly string AssetVersion = BuildAssetVersion();
+
+    private static string BuildAssetVersion()
+    {
+        var assembly = typeof(MediarowWebIntegrationStartupFilter).Assembly;
+        var version = assembly.GetName().Version?.ToString() ?? "1";
+        using var sha = SHA256.Create();
+        foreach (string resource in new[] { "Jellyfin.Plugin.Mediarow.Web.mediarow-home.js", "Jellyfin.Plugin.Mediarow.Web.mediarow-home.css" })
+        {
+            using Stream? stream = assembly.GetManifestResourceStream(resource);
+            if (stream == null)
+            {
+                continue;
+            }
+
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            byte[] bytes = buffer.ToArray();
+            sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
+        }
+
+        sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+        string hash = Convert.ToHexString(sha.Hash ?? Array.Empty<byte>()).ToLowerInvariant();
+        return hash.Length >= 8 ? $"{version}-{hash[..8]}" : version;
+    }
 
     public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
     {

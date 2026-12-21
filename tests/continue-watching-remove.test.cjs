@@ -189,13 +189,24 @@ function createFakeDom() {
         _matchesSimple(selector) {
             const s = selector.trim();
             if (s === '.actionSheet') return this.classList.contains('actionSheet');
+            if (s === '[role="menu"]') return this.getAttribute('role') === 'menu';
             if (s === '.actionSheetScroller') return this.classList.contains('actionSheetScroller');
             if (s === '.actionSheetContent') return this.classList.contains('actionSheetContent');
             if (s === '.actionSheetTitle') return this.classList.contains('actionSheetTitle');
             if (s === '.actionSheetMenuItem') return this.classList.contains('actionSheetMenuItem');
+            if (s === '[role="menuitem"]') return this.getAttribute('role') === 'menuitem';
             if (s === '.actionSheetMenuItem[data-id="delete"]') return this.classList.contains('actionSheetMenuItem') && this.getAttribute('data-id') === 'delete';
+            if (s === '[role="menuitem"][data-id="delete"]') return this.getAttribute('role') === 'menuitem' && this.getAttribute('data-id') === 'delete';
+            if (s === '[data-id="playallfromhere"]') return this.getAttribute('data-id') === 'playallfromhere';
+            if (s === '[data-id="resume"]') return this.getAttribute('data-id') === 'resume';
+            if (s === '[data-id="play"]') return this.getAttribute('data-id') === 'play';
+            if (s === '[data-id="delete"]') return this.getAttribute('data-id') === 'delete';
             if (s === '[data-mediarow-action="remove-continue-watching"]') return this.getAttribute('data-mediarow-action') === 'remove-continue-watching';
+            if (s === '[data-mediarow-action="remove-next-up"]') return this.getAttribute('data-mediarow-action') === 'remove-next-up';
             if (s === '.sectionTitle') return this.classList.contains('sectionTitle');
+            if (s === 'h2') return this.tagName === 'H2';
+            if (s === '.headerText') return this.classList.contains('headerText');
+            if (s === '.sectionTitle-sectionTitle') return this.classList.contains('sectionTitle-sectionTitle');
             if (s === '.itemProgressBar') return this.classList.contains('itemProgressBar');
             if (s === '.card') return this.classList.contains('card');
             if (s === '.btnCloseActionSheet') return this.classList.contains('btnCloseActionSheet');
@@ -206,6 +217,10 @@ function createFakeDom() {
             if (s === '.cardText-first') return this.classList.contains('cardText-first');
             if (s === '.mediarowHomeCardTitle') return this.classList.contains('mediarowHomeCardTitle');
             if (s === '.cardText') return this.classList.contains('cardText');
+            const directCardMatch = /^\.card\[data-id="(.+)"\]$/.exec(s);
+            if (directCardMatch) {
+                return this.classList.contains('card') && this.getAttribute('data-id') === directCardMatch[1];
+            }
             const cwCardMatch = /^\.verticalSection \.card\[data-id="(.+)"\]$/.exec(s);
             if (cwCardMatch) {
                 let p = this.parentNode;
@@ -346,16 +361,18 @@ function createActionSheetHarness(deleteOutcome = 'ok') {
     };
 }
 
-test('classifyCardSection distinguishes Continue Watching from Next Up and normal library rows', () => {
+test('classifyCardSection distinguishes Continue Watching, Next Up, and normal library rows', () => {
     const h = createActionSheetHarness();
     const cwEn = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-1', cardTitle: 'Show', posTicks: 90000 });
-    const cwLocalized = h.buildStockSection({ title: 'Weiterschauen', monitor: 'videoplayback,markplayed', cardId: 'ep-2', cardTitle: 'Show', posTicks: 90000 });
-    const nextUp = h.buildStockSection({ title: 'Next Up', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-3', cardTitle: 'Show' });
+    const cwLocalized = h.buildStockSection({ title: 'Weiterschauen', sectionClass: 'section1', monitor: 'videoplayback,markplayed', cardId: 'ep-2', cardTitle: 'Show', posTicks: 90000 });
+    const nextUp = h.buildStockSection({ title: 'Next Up >', sectionClass: 'section2', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-3', cardTitle: 'Show' });
+    const nextUpLocalized = h.buildStockSection({ title: 'Als Nächstes', monitor: 'videoplayback,markplayed', linkHref: '#/list?other=1', cardId: 'ep-4', cardTitle: 'Show' });
     const latest = h.buildStockSection({ title: 'Latest Movies', linkHref: '#/movies', cardId: 'mv-1', cardTitle: 'Movie', posTicks: 90000 });
 
     assert.equal(h.context.classifyCardSection(cwEn.card), 'continueWatching');
     assert.equal(h.context.classifyCardSection(cwLocalized.card), 'continueWatching');
     assert.equal(h.context.classifyCardSection(nextUp.card), 'nextUp');
+    assert.equal(h.context.classifyCardSection(nextUpLocalized.card), 'nextUp');
     assert.equal(h.context.classifyCardSection(latest.card), null);
 });
 
@@ -394,23 +411,65 @@ test('actionSheet injects Remove from Continue Watching once, calls DELETE, clos
     assert.ok(h.toasts.some(t => /Removed Breaking Bad from Continue Watching/.test(t)));
 });
 
-test('actionSheet does not inject Remove from Continue Watching on Next Up or normal library cards', () => {
+test('actionSheet injects Remove from Next Up on Next Up cards and leaves normal library cards clean', async () => {
     const h = createActionSheetHarness('ok');
-    const nextUp = h.buildStockSection({ title: 'Next Up', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-99', cardTitle: 'Show' });
-    const latest = h.buildStockSection({ title: 'Latest Movies', linkHref: '#/movies', cardId: 'mv-99', cardTitle: 'Movie', posTicks: 1000 });
+    const nextUp = h.buildStockSection({ title: 'Next Up >', sectionClass: 'section2', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-99', cardTitle: 'Dutton Ranch' });
+    const latest = h.buildStockSection({ title: 'Latest Movies', linkHref: '#/movies', cardId: 'ep-99', cardTitle: 'Dutton Ranch', posTicks: 1000 });
+
+    // Stale hidden sheet earlier in DOM must be ignored in favor of the active visible sheet.
+    const staleSheet = h.openStockActionSheet('Old Closed Sheet');
+    staleSheet.sheet.offsetParent = null;
+    staleSheet.scroller.offsetParent = null;
 
     h.doc.emit('click', { target: nextUp.menuBtn });
-    const nextUpMenu = h.openStockActionSheet('Show - S1:E3');
-    assert.equal(nextUpMenu.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]'), null);
+    const nextUpMenu = h.openStockActionSheet('Dutton Ranch - S1:E2');
+    // Real browsers report offsetParent === null on position:fixed .actionSheet,
+    // while its child .actionSheetScroller has offsetParent === sheet when visible.
+    nextUpMenu.sheet.offsetParent = null;
+    nextUpMenu.scroller.offsetParent = nextUpMenu.sheet;
+    h.triggerObserver();
 
+    const injected = nextUpMenu.scroller.querySelectorAll('[data-mediarow-action="remove-next-up"]');
+    assert.equal(injected.length, 1);
+    assert.equal(nextUpMenu.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]'), null);
+    assert.equal(injected[0].children[1].children[0].textContent, 'Remove from Next Up');
+
+    injected[0].click();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.deepEqual(h.calls, ['DELETE /Mediarow/Home/NextUp/ep-99?userId=user-a']);
+    assert.equal(nextUp.card.parentNode, null);
+    assert.equal(nextUp.section.classList.contains('hide'), true);
+    assert.equal(latest.card.parentNode, latest.container);
+    assert.ok(h.toasts.some(t => /Removed Dutton Ranch from Next Up/.test(t)));
+
+    // Normal library card injects neither action.
     h.doc.emit('click', { target: latest.menuBtn });
     const latestMenu = h.openStockActionSheet('Movie');
     assert.equal(latestMenu.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]'), null);
+    assert.equal(latestMenu.scroller.querySelector('[data-mediarow-action="remove-next-up"]'), null);
 });
 
-test('actionSheet right-click works and restores stock card if DELETE fails', async () => {
+test('reused actionSheet strips stale Remove button when opened on a normal library card', () => {
+    const h = createActionSheetHarness('ok');
+    const cw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-10', cardTitle: 'Smallville', posTicks: 400000 });
+    const latest = h.buildStockSection({ title: 'Latest Movies', linkHref: '#/movies', cardId: 'mv-10', cardTitle: 'Heat', posTicks: 400000 });
+
+    h.doc.emit('click', { target: cw.menuBtn });
+    const reusedSheet = h.openStockActionSheet('Smallville - S10E03');
+    assert.ok(reusedSheet.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]'));
+
+    // Simulate Jellyfin reusing the exact same .actionSheet DOM for a normal library card.
+    h.doc.emit('click', { target: latest.menuBtn });
+    h.triggerObserver();
+    assert.equal(reusedSheet.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]'), null);
+    assert.equal(reusedSheet.scroller.querySelector('[data-mediarow-action="remove-next-up"]'), null);
+});
+
+test('actionSheet right-click works and restores stock card if Continue Watching or Next Up DELETE fails', async () => {
     const h = createActionSheetHarness('fail');
     const cw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-77', cardTitle: 'Dark', posTicks: 300000 });
+    const nextUp = h.buildStockSection({ title: 'Next Up', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-78', cardTitle: 'Lost' });
 
     h.doc.emit('contextmenu', { target: cw.card });
     const menu = h.openStockActionSheet('Dark - S1:E1');
@@ -421,8 +480,22 @@ test('actionSheet right-click works and restores stock card if DELETE fails', as
     await new Promise(resolve => setImmediate(resolve));
 
     assert.deepEqual(h.calls, ['DELETE /Mediarow/Home/ContinueWatching/ep-77?userId=user-a']);
-    // Failed DELETE restores the stock Continue Watching card and un-hides the section.
     assert.equal(cw.card.parentNode, cw.container);
     assert.equal(cw.section.classList.contains('hide'), false);
     assert.equal(h.homeRefreshes(), 1);
+
+    h.doc.emit('contextmenu', { target: nextUp.card });
+    const nextUpMenu = h.openStockActionSheet('Lost - S1:E2');
+    const nextUpBtn = nextUpMenu.scroller.querySelector('[data-mediarow-action="remove-next-up"]');
+    assert.ok(nextUpBtn);
+
+    nextUpBtn.click();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.deepEqual(h.calls, [
+        'DELETE /Mediarow/Home/ContinueWatching/ep-77?userId=user-a',
+        'DELETE /Mediarow/Home/NextUp/ep-78?userId=user-a'
+    ]);
+    assert.equal(nextUp.card.parentNode, nextUp.container);
+    assert.equal(nextUp.section.classList.contains('hide'), false);
 });

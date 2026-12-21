@@ -14,6 +14,7 @@ public sealed class UserPreferenceStore
     public const string FileName = "user-preferences.json";
     public const string LegacyFileName = "home-sections-users.json";
     public const int MaxNotInterested = 2000;
+    public const int MaxHiddenNextUp = 500;
     public const int MaxSectionIds = 200;
     public const int MaxSectionIdLength = 200;
 
@@ -105,6 +106,57 @@ public sealed class UserPreferenceStore
 
     public UserHomePreferences RemoveNotInterested(Guid userId, Guid itemId) =>
         Update(userId, new UserPreferencesUpdate { RemoveNotInterested = new List<Guid> { itemId } });
+
+    public UserHomePreferences HideNextUp(Guid userId, IEnumerable<Guid> itemIds)
+    {
+        var ids = itemIds.Where(id => id != Guid.Empty).Distinct().ToArray();
+        if (ids.Length == 0)
+        {
+            return Get(userId);
+        }
+
+        return Mutate(userId, preferences =>
+        {
+            foreach (Guid id in ids)
+            {
+                preferences.HiddenNextUpIds.Remove(id);
+                preferences.HiddenNextUpIds.Add(id);
+            }
+
+            if (preferences.HiddenNextUpIds.Count > MaxHiddenNextUp)
+            {
+                preferences.HiddenNextUpIds.RemoveRange(0, preferences.HiddenNextUpIds.Count - MaxHiddenNextUp);
+            }
+        });
+    }
+
+    public UserHomePreferences UnhideNextUp(Guid userId, IEnumerable<Guid> itemIds)
+    {
+        if (userId == Guid.Empty)
+        {
+            return new UserHomePreferences();
+        }
+
+        var ids = itemIds.Where(id => id != Guid.Empty).ToHashSet();
+        if (ids.Count == 0)
+        {
+            return Get(userId);
+        }
+
+        lock (_syncRoot)
+        {
+            if (!_preferences.TryGetValue(userId, out UserHomePreferences? existing) ||
+                !existing.HiddenNextUpIds.Any(ids.Contains))
+            {
+                return existing?.Clone() ?? new UserHomePreferences();
+            }
+        }
+
+        return Mutate(userId, preferences =>
+        {
+            preferences.HiddenNextUpIds.RemoveAll(ids.Contains);
+        });
+    }
 
     /// <summary>
     /// Legacy enabled-sections API: everything not in <paramref name="enabledSectionIds"/> becomes hidden.

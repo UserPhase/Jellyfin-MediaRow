@@ -19,6 +19,9 @@ public sealed class UserHomePreferences
     /// <summary>Titles the user dismissed with "Not interested".</summary>
     public List<NotInterestedEntry> NotInterested { get; set; } = new();
 
+    /// <summary>Series or item ids the user removed from Next Up (auto-cleared when played again).</summary>
+    public List<Guid> HiddenNextUpIds { get; set; } = new();
+
     /// <summary>
     /// Enabled-section allow-list migrated from the old home-sections-users.json (null = no legacy restriction).
     /// Cleared the first time the user saves <see cref="HiddenSections"/>.
@@ -33,6 +36,7 @@ public sealed class UserHomePreferences
         HiddenSections = new List<string>(HiddenSections),
         HideWatched = HideWatched,
         NotInterested = NotInterested.Select(entry => entry.Clone()).ToList(),
+        HiddenNextUpIds = new List<Guid>(HiddenNextUpIds),
         LegacyEnabledSections = LegacyEnabledSections == null ? null : new List<string>(LegacyEnabledSections),
         UpdatedUtc = UpdatedUtc
     };

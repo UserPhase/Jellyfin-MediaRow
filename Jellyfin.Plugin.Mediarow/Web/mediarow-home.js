@@ -1669,7 +1669,9 @@
     function findMenuTriggerTarget(element, stopAt) {
         while (element && element !== stopAt && element.getAttribute) {
             var action = element.getAttribute('data-action');
-            if (action === 'menu' || (element.classList && element.classList.contains('btnCardMenu'))) {
+            var cls = element.classList;
+            if (action === 'menu' ||
+                (cls && (cls.contains('btnCardMenu') || cls.contains('btnCardOptions') || cls.contains('more_vert') || cls.contains('more_horiz')))) {
                 return element;
             }
             element = element.parentNode;
@@ -1682,7 +1684,31 @@
         if (card) {
             return card;
         }
-        return findAncestor(element, 'mediarowHomeCard');
+        var mediarowCard = findAncestor(element, 'mediarowHomeCard');
+        if (mediarowCard) {
+            return mediarowCard;
+        }
+        while (element && element.getAttribute) {
+            if (element.getAttribute('data-id') && findAncestor(element, 'itemsContainer')) {
+                return element;
+            }
+            element = element.parentNode;
+        }
+        return null;
+    }
+
+    function findHomeSectionForCard(card) {
+        var element = card ? card.parentNode : null;
+        while (element) {
+            var cls = element.classList;
+            var name = String(element.className || '');
+            if ((cls && (cls.contains('verticalSection') || cls.contains('homeSection') || cls.contains('section'))) ||
+                /(?:^|\s)section\d+(?:\s|$)/.test(name)) {
+                return element;
+            }
+            element = element.parentNode;
+        }
+        return null;
     }
 
     function extractCardItemId(card) {
@@ -1723,12 +1749,12 @@
                 : null;
         }
 
-        var section = findAncestor(card, 'verticalSection');
+        var section = findHomeSectionForCard(card);
         if (!section) {
             return null;
         }
 
-        var titleEl = section.querySelector ? section.querySelector('.sectionTitle') : null;
+        var titleEl = section.querySelector ? section.querySelector('.sectionTitle, h2, .headerText, .sectionTitle-sectionTitle') : null;
         var titleText = normalizeMenuText(titleEl && titleEl.textContent);
         var sectionLink = section.querySelector
             ? section.querySelector('a.sectionTitleTextButton, .sectionTitleContainer a[href]')
@@ -1736,20 +1762,34 @@
         var linkHref = normalizeMenuText(sectionLink && sectionLink.getAttribute && sectionLink.getAttribute('href'));
         var sectionClasses = ' ' + String(section.className || '').toLowerCase() + ' ';
         var sectionAttr = normalizeMenuText(section.getAttribute && (section.getAttribute('data-section') || section.getAttribute('data-section-type')));
+        var posTicks = parseInt(card.getAttribute && card.getAttribute('data-positionticks'), 10);
+        var hasProgress = !!(card.querySelector && card.querySelector('.itemProgressBar'));
+
+        if (sectionClasses.indexOf(' continuewatchingnextup ') !== -1) {
+            return (posTicks > 0 || hasProgress) ? 'continueWatching' : 'nextUp';
+        }
 
         if (sectionClasses.indexOf(' nextupsection ') !== -1 ||
+            sectionClasses.indexOf(' nextup ') !== -1 ||
             sectionAttr === 'nextup' ||
             linkHref.indexOf('type=nextup') !== -1 ||
             linkHref.indexOf('/nextup') !== -1 ||
-            titleText === 'next up') {
+            titleText.indexOf('next up') !== -1) {
             return 'nextUp';
         }
 
         if (sectionClasses.indexOf(' resumesection ') !== -1 ||
+            sectionClasses.indexOf(' continuewatching ') !== -1 ||
             sectionAttr === 'resume' ||
             sectionAttr === 'continuewatching' ||
-            titleText === 'continue watching') {
+            titleText.indexOf('continue watching') !== -1) {
             return 'continueWatching';
+        }
+
+        // Home Screen Sections stamps data-page on all its rows including Recently Added;
+        // do not fall through to the playback-monitor heuristic for those.
+        if (section.getAttribute && section.getAttribute('data-page') !== null) {
+            return null;
         }
 
         // Localized Jellyfin Web fallback: only Continue Watching and Next Up attach
@@ -1757,25 +1797,41 @@
         var itemsContainer = findAncestor(card, 'itemsContainer');
         var monitor = normalizeMenuText(itemsContainer && itemsContainer.getAttribute && itemsContainer.getAttribute('data-monitor'));
         if (monitor.indexOf('videoplayback') !== -1 && monitor.indexOf('markplayed') !== -1) {
-            var posTicks = parseInt(card.getAttribute && card.getAttribute('data-positionticks'), 10);
-            var hasProgress = !!(card.querySelector && card.querySelector('.itemProgressBar'));
-            if (!sectionLink || posTicks > 0 || hasProgress) {
+            if (posTicks > 0 || hasProgress || !sectionLink) {
                 return 'continueWatching';
             }
+            return 'nextUp';
         }
 
         return null;
     }
 
-    function removeStockContinueWatchingCard(itemId, sourceCard) {
+    function nextUpUrl(apiClient, itemId) {
+        return apiClient.getUrl('Mediarow/Home/NextUp/' + encodeURIComponent(itemId) + '?userId=' + encodeURIComponent(getUserId(apiClient)));
+    }
+
+    function removeFromNextUp(apiClient, item) {
+        var name = (item && item.Name) || 'This title';
+        var url = nextUpUrl(apiClient, item.Id);
+        showToast('Removed ' + name + ' from Next Up.');
+        return Promise.resolve(sendJson(apiClient, 'DELETE', url)).then(function () {
+            return true;
+        }, function (error) {
+            console.warn('Mediarow could not remove from Next Up', error);
+            showToast('Could not remove ' + name + ' from Next Up. Try again.');
+            return false;
+        });
+    }
+
+    function removeStockSectionCard(itemId, sourceCard, sectionKind) {
         var safeId = escapeAttrSelector(itemId);
         var targets = [];
-        if (sourceCard && sourceCard.parentNode && classifyCardSection(sourceCard) === 'continueWatching') {
+        if (sourceCard && sourceCard.parentNode && classifyCardSection(sourceCard) === sectionKind) {
             targets.push(sourceCard);
         }
         if (document && document.querySelectorAll) {
-            Array.prototype.slice.call(document.querySelectorAll('.verticalSection .card[data-id="' + safeId + '"]')).forEach(function (card) {
-                if (targets.indexOf(card) === -1 && classifyCardSection(card) === 'continueWatching') {
+            Array.prototype.slice.call(document.querySelectorAll('.card[data-id="' + safeId + '"]')).forEach(function (card) {
+                if (targets.indexOf(card) === -1 && classifyCardSection(card) === sectionKind) {
                     targets.push(card);
                 }
             });
@@ -1788,7 +1844,7 @@
                 return;
             }
             var nextSibling = card.nextSibling || null;
-            var section = findAncestor(card, 'verticalSection');
+            var section = findHomeSectionForCard(card);
             var hidSection = false;
             parent.removeChild(card);
             if (section && section.classList && section.querySelectorAll && section.querySelectorAll('.card').length === 0) {
@@ -1847,13 +1903,18 @@
         }
     }
 
-    function createContinueWatchingActionSheetItem(label, onClick) {
+    function createActionSheetRemoveItem(label, actionId, dataId, itemId, sectionKind, sampleItem, onClick) {
         var button = document.createElement('button');
         button.type = 'button';
         button.setAttribute('is', 'emby-button');
-        button.className = 'listItem listItem-button actionSheetMenuItem emby-button';
-        button.setAttribute('data-id', 'mediarow-remove-continue-watching');
-        button.setAttribute('data-mediarow-action', 'remove-continue-watching');
+        var baseClass = (sampleItem && sampleItem.className)
+            ? String(sampleItem.className).replace(/\bselected\b/g, '').replace(/\s+/g, ' ').trim()
+            : 'listItem listItem-button actionSheetMenuItem emby-button';
+        button.className = baseClass || 'listItem listItem-button actionSheetMenuItem emby-button';
+        button.setAttribute('data-id', dataId);
+        button.setAttribute('data-mediarow-action', actionId);
+        button.setAttribute('data-mediarow-item-id', itemId);
+        button.setAttribute('data-mediarow-surface', sectionKind);
 
         var icon = document.createElement('span');
         icon.className = 'actionsheetMenuItemIcon listItemIcon listItemIcon-transparent material-icons remove_circle_outline';
@@ -1874,16 +1935,97 @@
         return button;
     }
 
+    function fitActionSheetWidth(sheet) {
+        try {
+            if (!sheet || !sheet.style || !document || !document.documentElement) {
+                return;
+            }
+            var viewportWidth = document.documentElement.clientWidth || (window && window.innerWidth) || 0;
+            if (!viewportWidth) {
+                return;
+            }
+            var left = parseFloat(sheet.style.left);
+            if (!isFinite(left)) {
+                return;
+            }
+            var width = sheet.offsetWidth || 0;
+            if (width > 0 && width <= viewportWidth - 20 && (left + width) > (viewportWidth - 10)) {
+                sheet.style.left = Math.max(10, viewportWidth - width - 10) + 'px';
+            }
+        } catch (error) {
+            // Preserve Jellyfin Web's default positioning if layout metrics are unavailable.
+        }
+    }
+
+    function isActionSheetVisible(sheet, scroller) {
+        if (!sheet) {
+            return false;
+        }
+        if (sheet.classList && sheet.classList.contains('hide')) {
+            return false;
+        }
+        if (sheet.style && (sheet.style.display === 'none' || sheet.style.visibility === 'hidden')) {
+            return false;
+        }
+        if (window && typeof window.getComputedStyle === 'function') {
+            try {
+                var computed = window.getComputedStyle(sheet);
+                if (computed && (computed.display === 'none' || computed.visibility === 'hidden')) {
+                    return false;
+                }
+            } catch (error) {
+                // Ignore computed style errors in non-standard DOM environments.
+            }
+        }
+        if (scroller && scroller !== sheet && typeof scroller.offsetParent !== 'undefined') {
+            return scroller.offsetParent !== null;
+        }
+        if (typeof sheet.offsetParent !== 'undefined' && sheet.offsetParent === null) {
+            if (window && typeof window.getComputedStyle === 'function') {
+                try {
+                    var sheetStyle = window.getComputedStyle(sheet);
+                    if (sheetStyle && sheetStyle.position === 'fixed') {
+                        return true;
+                    }
+                } catch (error) {
+                    // Fall through to hidden verdict.
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    function getActiveActionSheet() {
+        if (!document || !document.querySelectorAll) {
+            return null;
+        }
+        var sheets = Array.prototype.slice.call(document.querySelectorAll('.actionSheet, [role="menu"]'));
+        if (!sheets.length) {
+            return null;
+        }
+        for (var i = sheets.length - 1; i >= 0; i--) {
+            var candidate = sheets[i];
+            if (!candidate) {
+                continue;
+            }
+            var candidateScroller = candidate.querySelector
+                ? (candidate.querySelector('.actionSheetScroller') || candidate.querySelector('.actionSheetContent') || candidate)
+                : candidate;
+            if (isActionSheetVisible(candidate, candidateScroller)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     function watchContinueWatchingActionSheet() {
-        var MENU_CONTEXT_TTL_MS = 2500;
+        var MENU_CONTEXT_TTL_MS = 15000;
         var pendingMenuContext = null;
+        var hasInjectedMenuItem = false;
 
         function captureFromCard(card) {
             var sectionKind = classifyCardSection(card);
-            if (sectionKind !== 'continueWatching') {
-                pendingMenuContext = null;
-                return;
-            }
             var itemId = extractCardItemId(card);
             if (!itemId) {
                 pendingMenuContext = null;
@@ -1893,12 +2035,53 @@
                 itemId: itemId,
                 name: extractCardTitle(card),
                 card: card,
-                sectionKind: sectionKind,
+                sectionKind: (sectionKind === 'continueWatching' || sectionKind === 'nextUp') ? sectionKind : null,
                 capturedAt: Date.now()
             };
         }
 
+        function scheduleEnhanceChecks() {
+            setTimeout(enhanceOpenActionSheets, 0);
+            setTimeout(enhanceOpenActionSheets, 60);
+            setTimeout(enhanceOpenActionSheets, 250);
+        }
+
+        function removeExistingInjectedButtons(scroller) {
+            if (!scroller || !scroller.querySelectorAll) {
+                return;
+            }
+            var existingButtons = Array.prototype.slice.call(
+                scroller.querySelectorAll('[data-mediarow-action="remove-continue-watching"], [data-mediarow-action="remove-next-up"]')
+            );
+            existingButtons.forEach(function (button) {
+                if (button && button.parentNode) {
+                    button.parentNode.removeChild(button);
+                }
+            });
+            hasInjectedMenuItem = false;
+        }
+
         function enhanceOpenActionSheets() {
+            var sheet = getActiveActionSheet();
+            if (!sheet) {
+                return false;
+            }
+            var scroller = sheet.querySelector
+                ? (sheet.querySelector('.actionSheetScroller') || sheet.querySelector('.actionSheetContent') || sheet)
+                : sheet;
+            if (!scroller || !scroller.querySelector) {
+                return false;
+            }
+
+            var mediaItemAction = scroller.querySelector(
+                '[data-id="playallfromhere"], [data-id="resume"], [data-id="play"], [data-id="delete"]'
+            );
+            if (!mediaItemAction) {
+                // Non-item sheet (sort menu, subtitle/audio picker, etc.): remove any leaked button.
+                removeExistingInjectedButtons(scroller);
+                return false;
+            }
+
             if (!pendingMenuContext) {
                 return false;
             }
@@ -1906,73 +2089,108 @@
                 pendingMenuContext = null;
                 return false;
             }
+
+            var ctx = pendingMenuContext;
+            if (!ctx.sectionKind) {
+                // User opened a menu on a normal library card; clear any stale button from a reused sheet.
+                removeExistingInjectedButtons(scroller);
+                pendingMenuContext = null;
+                return false;
+            }
+
             var apiClient = getApiClient();
             if (!apiClient || !getUserId(apiClient)) {
                 pendingMenuContext = null;
                 return false;
             }
-            if (!document || !document.querySelectorAll) {
-                return false;
-            }
-            var sheets = Array.prototype.slice.call(document.querySelectorAll('.actionSheet'));
-            for (var index = 0; index < sheets.length; index++) {
-                var sheet = sheets[index];
-                if (!sheet || (sheet.getAttribute && sheet.getAttribute('data-mediarow-cw-enhanced') === 'true')) {
-                    continue;
-                }
-                var scroller = sheet.querySelector
-                    ? (sheet.querySelector('.actionSheetScroller') || sheet.querySelector('.actionSheetContent') || sheet)
-                    : sheet;
-                if (!scroller || !scroller.querySelector) {
-                    continue;
-                }
-                if (scroller.querySelector('[data-mediarow-action="remove-continue-watching"]')) {
-                    sheet.setAttribute('data-mediarow-cw-enhanced', 'true');
+
+            var existing = scroller.querySelector(
+                '[data-mediarow-action="remove-continue-watching"], [data-mediarow-action="remove-next-up"]'
+            );
+            if (existing) {
+                if (existing.getAttribute &&
+                    existing.getAttribute('data-mediarow-item-id') === ctx.itemId &&
+                    existing.getAttribute('data-mediarow-surface') === ctx.sectionKind) {
                     pendingMenuContext = null;
                     return true;
                 }
-                if (!scroller.querySelector('.actionSheetMenuItem')) {
-                    continue;
-                }
+                removeExistingInjectedButtons(scroller);
+            }
 
-                var ctx = pendingMenuContext;
-                pendingMenuContext = null;
-                sheet.setAttribute('data-mediarow-cw-enhanced', 'true');
-                var sheetTitle = sheet.querySelector ? sheet.querySelector('.actionSheetTitle') : null;
-                var displayName = ctx.name || (sheetTitle && sheetTitle.textContent ? String(sheetTitle.textContent).trim() : '') || 'This title';
+            var sampleItem = scroller.querySelector('.actionSheetMenuItem, [role="menuitem"]');
+            if (!sampleItem) {
+                return false;
+            }
 
-                var menuItem = createContinueWatchingActionSheetItem('Remove from Continue Watching', function () {
-                    var removed = removeStockContinueWatchingCard(ctx.itemId, ctx.card);
-                    setTimeout(function () {
-                        closeActionSheetIfOpen(sheet);
-                    }, 50);
-                    removeFromContinueWatching(apiClient, { Id: ctx.itemId, Name: displayName }).then(function (ok) {
-                        if (!ok) {
-                            restoreRemovedStockCards(removed);
-                        }
-                    });
+            pendingMenuContext = null;
+            var sheetTitle = sheet.querySelector ? sheet.querySelector('.actionSheetTitle') : null;
+            var displayName = ctx.name || (sheetTitle && sheetTitle.textContent ? String(sheetTitle.textContent).trim() : '') || 'This title';
+
+            var isNextUp = ctx.sectionKind === 'nextUp';
+            var label = isNextUp ? 'Remove from Next Up' : 'Remove from Continue Watching';
+            var actionAttr = isNextUp ? 'remove-next-up' : 'remove-continue-watching';
+            var dataId = isNextUp ? 'mediarow-remove-next-up' : 'mediarow-remove-continue-watching';
+
+            var menuItem = createActionSheetRemoveItem(label, actionAttr, dataId, ctx.itemId, ctx.sectionKind, sampleItem, function () {
+                var removed = removeStockSectionCard(ctx.itemId, ctx.card, ctx.sectionKind);
+                setTimeout(function () {
+                    closeActionSheetIfOpen(sheet);
+                }, 50);
+                var request = isNextUp
+                    ? removeFromNextUp(apiClient, { Id: ctx.itemId, Name: displayName })
+                    : removeFromContinueWatching(apiClient, { Id: ctx.itemId, Name: displayName });
+                request.then(function (ok) {
+                    if (!ok) {
+                        restoreRemovedStockCards(removed);
+                    }
                 });
+            });
 
-                var deleteItem = scroller.querySelector('.actionSheetMenuItem[data-id="delete"]');
-                if (deleteItem && deleteItem.parentNode === scroller) {
-                    scroller.insertBefore(menuItem, deleteItem);
-                } else {
-                    scroller.appendChild(menuItem);
-                }
+            var deleteItem = scroller.querySelector('.actionSheetMenuItem[data-id="delete"], [role="menuitem"][data-id="delete"]');
+            if (deleteItem && deleteItem.parentNode) {
+                deleteItem.parentNode.insertBefore(menuItem, deleteItem);
+            } else if (sampleItem && sampleItem.parentNode) {
+                sampleItem.parentNode.appendChild(menuItem);
+            } else {
+                scroller.appendChild(menuItem);
+            }
+            fitActionSheetWidth(sheet);
+            hasInjectedMenuItem = true;
+            return true;
+        }
+
+        function isInsideOpenMenu(element) {
+            if (findAncestor(element, 'actionSheet')) {
                 return true;
+            }
+            while (element && element.getAttribute) {
+                if (element.getAttribute('role') === 'menu') {
+                    return true;
+                }
+                element = element.parentNode;
             }
             return false;
         }
 
         if (document && document.addEventListener) {
+            document.addEventListener('pointerdown', function (event) {
+                if (!event || isInsideOpenMenu(event.target)) {
+                    return;
+                }
+                var card = findCardForElement(event.target);
+                if (card && (event.pointerType === 'touch' || findMenuTriggerTarget(event.target, card.parentNode))) {
+                    captureFromCard(card);
+                }
+            }, true);
+
             document.addEventListener('click', function (event) {
-                if (findAncestor(event.target, 'actionSheet')) {
+                if (isInsideOpenMenu(event.target)) {
                     return;
                 }
                 var card = findCardForElement(event.target);
                 if (card && findMenuTriggerTarget(event.target, card.parentNode)) {
                     captureFromCard(card);
-                    setTimeout(enhanceOpenActionSheets, 0);
+                    scheduleEnhanceChecks();
                 } else {
                     pendingMenuContext = null;
                 }
@@ -1982,33 +2200,26 @@
                 var card = findCardForElement(event.target);
                 if (card) {
                     captureFromCard(card);
-                    setTimeout(enhanceOpenActionSheets, 0);
-                } else {
-                    pendingMenuContext = null;
-                }
-            }, true);
-
-            document.addEventListener('pointerdown', function (event) {
-                if (!event || event.pointerType !== 'touch' || findAncestor(event.target, 'actionSheet')) {
-                    return;
-                }
-                var card = findCardForElement(event.target);
-                if (card) {
-                    captureFromCard(card);
+                    scheduleEnhanceChecks();
                 } else {
                     pendingMenuContext = null;
                 }
             }, true);
         }
 
-        if (window && window.MutationObserver && (document.body || document.documentElement)) {
+        if (window && window.MutationObserver && (document.documentElement || document.body)) {
             var sheetObserver = new window.MutationObserver(function () {
-                if (!pendingMenuContext) {
+                if (!pendingMenuContext && !hasInjectedMenuItem) {
                     return;
                 }
                 enhanceOpenActionSheets();
             });
-            sheetObserver.observe(document.body || document.documentElement, { childList: true, subtree: true });
+            sheetObserver.observe(document.documentElement || document.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['class']
+            });
         }
 
         return {

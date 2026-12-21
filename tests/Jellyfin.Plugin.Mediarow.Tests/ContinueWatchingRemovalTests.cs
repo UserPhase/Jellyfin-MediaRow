@@ -245,13 +245,136 @@ public sealed class ContinueWatchingRemovalTests
         Assert.Equal(0, tracker.GetResumeTicks(f.UserB.Id, movie.Id));
     }
 
+    [Fact]
+    public async Task RemoveFromNextUpPersistsPerUserFiltersNextUpAndUnhidesOnPlaybackStart()
+    {
+        using var f = new Fixture();
+        var seriesId = Guid.NewGuid();
+        var episode = new VisibleEpisode
+        {
+            Id = Guid.NewGuid(),
+            Name = "Earn Another Day",
+            SeriesId = seriesId,
+            SeriesName = "Dutton Ranch",
+            ParentIndexNumber = 1,
+            IndexNumber = 2,
+            RunTimeTicks = 30_000_000
+        };
+        f.LibraryItems[episode.Id] = episode;
+
+        var store = new UserPreferenceStore(f.Root, NullLogger<UserPreferenceStore>.Instance);
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        var controller = f.CreateHomeController(f.UserA, tracker, f.CreateManager(tracker), store);
+
+        Assert.IsType<NoContentResult>(controller.RemoveFromNextUp(episode.Id, f.UserA.Id));
+
+        // Persisted for User A across reload; User B unaffected.
+        var reloadedStore = new UserPreferenceStore(f.Root, NullLogger<UserPreferenceStore>.Instance);
+        Assert.Contains(episode.Id, reloadedStore.Get(f.UserA.Id).HiddenNextUpIds);
+        Assert.Contains(seriesId, reloadedStore.Get(f.UserA.Id).HiddenNextUpIds);
+        Assert.Empty(reloadedStore.Get(f.UserB.Id).HiddenNextUpIds);
+
+        var otherEpisode = new BaseItemDto { Id = Guid.NewGuid(), SeriesId = Guid.NewGuid(), Name = "Other Show S1E1" };
+        var hiddenDto = new BaseItemDto { Id = episode.Id, SeriesId = seriesId, Name = episode.Name };
+        var seasonFilter = new SeasonEpisodeFilter(
+            f.Cache, f.Library, f.Users, null!, null!, null!, f.Guard(),
+            NullLogger<SeasonEpisodeFilter>.Instance, preferenceStore: store);
+
+        // User A Next Up filters out hidden show even when enableResumable=false.
+        var nextUpUserA = f.ActionContext(f.UserA, "TvShows", "GetNextUp", new()
+        {
+            ["userId"] = f.UserA.Id,
+            ["enableResumable"] = false
+        });
+        ActionExecutedContext? executedA = null;
+        await seasonFilter.OnActionExecutionAsync(nextUpUserA, () =>
+        {
+            executedA = new ActionExecutedContext(nextUpUserA, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>([hiddenDto, otherEpisode]) { TotalRecordCount = 2 })
+            };
+            return Task.FromResult(executedA);
+        });
+        var resultA = Assert.IsType<QueryResult<BaseItemDto>>(Assert.IsType<OkObjectResult>(executedA!.Result).Value);
+        Assert.Single(resultA.Items);
+        Assert.Equal(otherEpisode.Id, resultA.Items[0].Id);
+        Assert.Equal(1, resultA.TotalRecordCount);
+
+        // User B Next Up still receives both items.
+        var nextUpUserB = f.ActionContext(f.UserB, "TvShows", "GetNextUp", new()
+        {
+            ["userId"] = f.UserB.Id,
+            ["enableResumable"] = false
+        });
+        ActionExecutedContext? executedB = null;
+        await seasonFilter.OnActionExecutionAsync(nextUpUserB, () =>
+        {
+            executedB = new ActionExecutedContext(nextUpUserB, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>([hiddenDto, otherEpisode]) { TotalRecordCount = 2 })
+            };
+            return Task.FromResult(executedB);
+        });
+        var resultB = Assert.IsType<QueryResult<BaseItemDto>>(Assert.IsType<OkObjectResult>(executedB!.Result).Value);
+        Assert.Equal(2, resultB.Items.Count);
+
+        // Playing an episode of the series again automatically un-hides it from Next Up.
+        var progressFilter = new VirtualPlaybackProgressFilter(
+            f.Cache, tracker, NullLogger<VirtualPlaybackProgressFilter>.Instance,
+            f.Guard(), f.Library, f.Users, f.UserData, preferenceStore: store);
+        var playStart = f.ActionContext(f.UserA, "Playstate", "ReportPlaybackStart", new()
+        {
+            ["info"] = new PlaybackStartInfo { ItemId = episode.Id, PositionTicks = 0 }
+        });
+        await progressFilter.OnActionExecutionAsync(playStart, () => Task.FromResult(
+            new ActionExecutedContext(playStart, [], new object()) { Result = new NoContentResult() }));
+
+        Assert.Empty(store.Get(f.UserA.Id).HiddenNextUpIds);
+    }
+
+    [Fact]
+    public void RemoveFromNextUpEnforcesAuthorizationAndHiddenNativeProtection()
+    {
+        using var f = new Fixture();
+        var hiddenEpisode = new FolderHiddenEpisode
+        {
+            Id = Guid.NewGuid(),
+            Name = "Hidden Ep",
+            SeriesId = Guid.NewGuid()
+        };
+        f.LibraryItems[hiddenEpisode.Id] = hiddenEpisode;
+
+        var store = new UserPreferenceStore(f.Root, NullLogger<UserPreferenceStore>.Instance);
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        var manager = f.CreateManager(tracker);
+
+        Assert.IsType<UnauthorizedResult>(f.CreateHomeController(null, tracker, manager, store).RemoveFromNextUp(hiddenEpisode.Id, f.UserA.Id));
+        Assert.IsType<ForbidResult>(f.CreateHomeController(f.UserA, tracker, manager, store).RemoveFromNextUp(hiddenEpisode.Id, f.UserB.Id));
+
+        // Hidden native item -> 204 without writing to UserPreferenceStore.
+        Assert.IsType<NoContentResult>(f.CreateHomeController(f.UserA, tracker, manager, store).RemoveFromNextUp(hiddenEpisode.Id, f.UserA.Id));
+        Assert.Empty(store.Get(f.UserA.Id).HiddenNextUpIds);
+    }
+
     private sealed class VisibleMovie : Movie
     {
         public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => true;
         public override bool IsVisibleStandalone(User user) => true;
     }
 
+    private sealed class VisibleEpisode : Episode
+    {
+        public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => true;
+        public override bool IsVisibleStandalone(User user) => true;
+    }
+
     private sealed class FolderHiddenMovie : Movie
+    {
+        public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => true;
+        public override bool IsVisibleStandalone(User user) => false;
+    }
+
+    private sealed class FolderHiddenEpisode : Episode
     {
         public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => true;
         public override bool IsVisibleStandalone(User user) => false;
@@ -386,9 +509,9 @@ public sealed class ContinueWatchingRemovalTests
             return manager;
         }
 
-        public MediarowHomeController CreateHomeController(User? caller, VirtualResumeTracker tracker, HomeSectionManager manager)
+        public MediarowHomeController CreateHomeController(User? caller, VirtualResumeTracker tracker, HomeSectionManager manager, UserPreferenceStore? preferenceStore = null)
         {
-            var store = new UserPreferenceStore(Root, NullLogger<UserPreferenceStore>.Instance);
+            var store = preferenceStore ?? new UserPreferenceStore(Root, NullLogger<UserPreferenceStore>.Instance);
             var preferences = new UserPreferenceFilter(store, new EmptyWatchedLookup());
             var bootstrapper = new HomeSectionBootstrapper(manager, null!, Cache, tracker, NullLogger<HomeSectionBootstrapper>.Instance);
             var principal = caller == null
