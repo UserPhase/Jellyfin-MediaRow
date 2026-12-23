@@ -106,13 +106,32 @@ public sealed class VirtualPlaybackProgressFilter : IAsyncActionFilter, IOrdered
                 if (_preferenceStore != null)
                 {
                     var unhideIds = new List<Guid> { startItemId };
+                    Guid startedSeriesId = Guid.Empty;
                     if (startedNative is Episode startedEpisode && startedEpisode.SeriesId != Guid.Empty)
                     {
-                        unhideIds.Add(startedEpisode.SeriesId);
+                        startedSeriesId = startedEpisode.SeriesId;
+                        unhideIds.Add(startedSeriesId);
                     }
                     else if (startedNative == null && _itemCache.GetItem(startItemId)?.SeriesId is Guid cachedSeriesId && cachedSeriesId != Guid.Empty)
                     {
-                        unhideIds.Add(cachedSeriesId);
+                        startedSeriesId = cachedSeriesId;
+                        unhideIds.Add(startedSeriesId);
+                    }
+
+                    if (startedSeriesId != Guid.Empty && _library != null)
+                    {
+                        var hiddenNextUp = _preferenceStore.Get(userId).HiddenNextUpIds;
+                        if (hiddenNextUp != null && hiddenNextUp.Count > 0)
+                        {
+                            foreach (Guid hiddenId in hiddenNextUp)
+                            {
+                                if (_library.GetItemById(hiddenId) is Episode hiddenEpisode &&
+                                    hiddenEpisode.SeriesId == startedSeriesId)
+                                {
+                                    unhideIds.Add(hiddenId);
+                                }
+                            }
+                        }
                     }
 
                     _preferenceStore.UnhideContinueWatching(userId, unhideIds);

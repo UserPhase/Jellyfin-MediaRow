@@ -1,7 +1,14 @@
+using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net;
 using System.Text.Json;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Mediarow.Api;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
@@ -9,7 +16,8 @@ namespace Jellyfin.Plugin.Mediarow.Services;
 
 /// <summary>Identifies one episode for an intro/credits lookup.</summary>
 public sealed record SkipSegmentRequest(
-    string? ImdbId, string? TmdbId, string? AniListId, string? MalId, int? Season, int Episode, long? RuntimeTicks);
+    string? ImdbId, string? TmdbId, string? AniListId, string? MalId, int? Season, int Episode, long? RuntimeTicks,
+    bool IsMovie = false);
 
 /// <summary>A skippable part of an episode in ticks.</summary>
 public sealed record SkipSegment(MediaSegmentType Type, long StartTicks, long EndTicks);
@@ -29,18 +37,218 @@ public class SkipSegmentService(
     // Credits that end this close to the end of the episode run to the end, which also lets clients show "Next episode".
     private static readonly long CreditsTailTicks = TimeSpan.FromSeconds(30).Ticks;
     private static readonly long PastEndTicks = TimeSpan.FromMinutes(10).Ticks;
-    private static readonly TimeSpan SourceTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan HitCacheTtl = TimeSpan.FromHours(24);
+    private static readonly TimeSpan EmptyCacheTtl = TimeSpan.FromHours(2);
+    private static readonly TimeSpan TransientFailureCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan MalIdHitCacheTtl = TimeSpan.FromHours(24);
+    private static readonly TimeSpan MalIdMissCacheTtl = TimeSpan.FromHours(2);
+
+    private readonly ConcurrentDictionary<string, InFlightLookup> _inFlight = new(StringComparer.Ordinal);
+
+    internal TimeSpan SourceTimeout { get; init; } = TimeSpan.FromSeconds(6);
+
+    internal TimeSpan TransientNegativeTtl { get; init; } = TransientFailureCacheTtl;
+
+    internal sealed record WarmResult(IReadOnlyList<SkipSegment> Segments, bool FromCache, bool RateLimited);
+
+    private sealed class InFlightLookup
+    {
+        private int _waiters;
+        private readonly Lazy<Task<LookupResult>> _task;
+
+        public InFlightLookup(Func<InFlightLookup, Task<LookupResult>> start)
+        {
+            Cts = new CancellationTokenSource();
+            _task = new Lazy<Task<LookupResult>>(() => start(this), LazyThreadSafetyMode.ExecutionAndPublication);
+        }
+
+        public CancellationTokenSource Cts { get; }
+
+        public Task<LookupResult> Task => _task.Value;
+
+        public bool TryAddWaiter()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _waiters);
+                if (current < 0)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _waiters, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        public bool ReleaseWaiter(bool cancelIfLast)
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _waiters);
+                if (current <= 0)
+                {
+                    return false;
+                }
+
+                int next = current == 1 && cancelIfLast ? -1 : current - 1;
+                if (Interlocked.CompareExchange(ref _waiters, next, current) == current)
+                {
+                    return next == -1;
+                }
+            }
+        }
+    }
+
+    private sealed record CachedMalId(int? MalId);
+
+    private sealed record ProviderResult(RawSegments Segments, bool TransientFailure, bool RateLimited = false);
+
+    private sealed record LookupResult(RawSegments Segments, bool HadTransientFailure, bool RateLimited);
+
+    public static SkipSegmentRequest? BuildRequest(Episode episode, Series? series)
+    {
+        if (episode.IndexNumber is not { } number || series == null)
+        {
+            return null;
+        }
+
+        string? Id(string name) => series.GetProviderId(name) is { Length: > 0 } value && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim()
+            : null;
+
+        var request = new SkipSegmentRequest(
+            Id("Imdb"), Id("Tmdb"), Id("AniList"), Id("Mal") ?? Id("MyAnimeList"),
+            episode.ParentIndexNumber, number, episode.RunTimeTicks);
+        return HasEligibleProvider(request) ? request : null;
+    }
+
+    /// <summary>Builds a movie lookup; only TheIntroDB (TMDB ids) carries movie markers.</summary>
+    public static SkipSegmentRequest? BuildRequest(Movie movie)
+    {
+        string? Id(string name) => movie.GetProviderId(name) is { Length: > 0 } value && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim()
+            : null;
+
+        var request = new SkipSegmentRequest(Id("Imdb"), Id("Tmdb"), null, null, null, 0, movie.RunTimeTicks, IsMovie: true);
+        return HasEligibleProvider(request) ? request : null;
+    }
+
+    /// <summary>Builds a lookup for any supported item (episode or movie), resolving the parent series when needed.</summary>
+    public static SkipSegmentRequest? BuildRequest(BaseItem? item, ILibraryManager? libraryManager)
+    {
+        switch (item)
+        {
+            case Episode episode:
+                var series = (episode.SeriesId != Guid.Empty ? libraryManager?.GetItemById(episode.SeriesId) as Series : null)
+                    ?? episode.Series;
+                return BuildRequest(episode, series);
+            case Movie movie:
+                return BuildRequest(movie);
+            default:
+                return null;
+        }
+    }
+
+    public static bool HasEligibleProvider(SkipSegmentRequest request)
+    {
+        if (request.IsMovie)
+        {
+            return !string.IsNullOrWhiteSpace(request.TmdbId);
+        }
+
+        bool hasMalOrAniList = !string.IsNullOrWhiteSpace(request.MalId) || !string.IsNullOrWhiteSpace(request.AniListId);
+        bool hasImdbOrTmdb = !string.IsNullOrWhiteSpace(request.ImdbId) || !string.IsNullOrWhiteSpace(request.TmdbId);
+        return (request.Season is null or <= 1 && hasMalOrAniList) ||
+            (request.Season != null && hasImdbOrTmdb);
+    }
+
+    private static string CacheKey(SkipSegmentRequest request) =>
+        request.IsMovie
+            ? $"mediarow-skip:movie:{request.TmdbId}"
+            : $"mediarow-skip:{request.ImdbId}:{request.TmdbId}:{request.AniListId}:{request.MalId}:{request.Season}:{request.Episode}";
+
+    internal bool IsCached(SkipSegmentRequest request) =>
+        cache.TryGetValue<RawSegments>(CacheKey(request), out var cached) && cached != null;
 
     public async Task<IReadOnlyList<SkipSegment>> GetSegmentsAsync(SkipSegmentRequest request, CancellationToken cancellationToken)
     {
-        var key = $"mediarow-skip:{request.ImdbId}:{request.TmdbId}:{request.AniListId}:{request.MalId}:{request.Season}:{request.Episode}";
-        if (!cache.TryGetValue<RawSegments>(key, out var raw) || raw == null)
+        var result = await GetOrWarmAsync(request, cancellationToken).ConfigureAwait(false);
+        return result.Segments;
+    }
+
+    internal Task<WarmResult> WarmSegmentsAsync(SkipSegmentRequest request, CancellationToken cancellationToken) =>
+        GetOrWarmAsync(request, cancellationToken);
+
+    private async Task<WarmResult> GetOrWarmAsync(SkipSegmentRequest request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var key = CacheKey(request);
+        if (cache.TryGetValue<RawSegments>(key, out var cached) && cached != null)
         {
-            raw = await LookupAsync(request, cancellationToken).ConfigureAwait(false);
-            cache.Set(key, raw, raw.IsEmpty ? TimeSpan.FromHours(2) : TimeSpan.FromHours(12));
+            return new WarmResult(Normalize(cached, request.RuntimeTicks), FromCache: true, RateLimited: false);
         }
 
-        return Normalize(raw, request.RuntimeTicks);
+        var outcome = await CoalesceLookupAsync(key, request, cancellationToken).ConfigureAwait(false);
+        return new WarmResult(Normalize(outcome.Segments, request.RuntimeTicks), FromCache: false, outcome.RateLimited);
+    }
+
+    private async Task<LookupResult> CoalesceLookupAsync(string key, SkipSegmentRequest request, CancellationToken cancellationToken)
+    {
+        InFlightLookup entry;
+        while (true)
+        {
+            var candidate = new InFlightLookup(e => RunAndCacheAsync(key, request, e));
+            entry = _inFlight.GetOrAdd(key, candidate);
+            if (entry.TryAddWaiter())
+            {
+                break;
+            }
+
+            _inFlight.TryRemove(new KeyValuePair<string, InFlightLookup>(key, entry));
+        }
+
+        bool cancelledByCaller = false;
+        try
+        {
+            return await entry.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            cancelledByCaller = true;
+            throw;
+        }
+        finally
+        {
+            if (entry.ReleaseWaiter(cancelIfLast: cancelledByCaller))
+            {
+                _inFlight.TryRemove(new KeyValuePair<string, InFlightLookup>(key, entry));
+                entry.Cts.Cancel();
+            }
+        }
+    }
+
+    private async Task<LookupResult> RunAndCacheAsync(string key, SkipSegmentRequest request, InFlightLookup entry)
+    {
+        try
+        {
+            var outcome = await LookupAsync(request, entry.Cts.Token).ConfigureAwait(false);
+            if (!entry.Cts.IsCancellationRequested)
+            {
+                var ttl = !outcome.Segments.IsEmpty
+                    ? HitCacheTtl
+                    : outcome.HadTransientFailure ? TransientNegativeTtl : EmptyCacheTtl;
+                cache.Set(key, outcome.Segments, ttl);
+            }
+
+            return outcome;
+        }
+        finally
+        {
+            _inFlight.TryRemove(new KeyValuePair<string, InFlightLookup>(key, entry));
+        }
     }
 
     internal static IReadOnlyList<SkipSegment> Normalize(RawSegments raw, long? runtimeTicks)
@@ -54,7 +262,17 @@ public class SkipSegmentService(
             }
 
             long end;
-            if (type == MediaSegmentType.Outro &&
+            if (type == MediaSegmentType.Preview && value.End is null)
+            {
+                // A preview without an end runs to the end of the file.
+                if (runtimeTicks is not { } previewEnd)
+                {
+                    return;
+                }
+
+                end = previewEnd;
+            }
+            else if (type == MediaSegmentType.Outro &&
                 (value.End is null || (runtimeTicks is { } runtime && value.End >= runtime - CreditsTailTicks)))
             {
                 end = Math.Max(runtimeTicks ?? 0, value.End ?? value.Start) + PastEndTicks;
@@ -77,46 +295,69 @@ public class SkipSegmentService(
         Add(MediaSegmentType.Recap, raw.Recap);
         Add(MediaSegmentType.Intro, raw.Intro);
         Add(MediaSegmentType.Outro, raw.Outro);
+        Add(MediaSegmentType.Preview, raw.Preview);
         return result.OrderBy(segment => segment.StartTicks).ToList();
     }
 
-    private async Task<RawSegments> LookupAsync(SkipSegmentRequest request, CancellationToken cancellationToken)
+    private async Task<LookupResult> LookupAsync(SkipSegmentRequest request, CancellationToken cancellationToken)
     {
-        var sources = new List<Task<RawSegments>>();
-        if (request.Season is null or <= 1 && (request.MalId != null || request.AniListId != null))
+        var sources = new List<Task<ProviderResult>>();
+        if (request.IsMovie)
         {
-            sources.Add(Safe("AniSkip", () => FromAniSkipAsync(request, cancellationToken)));
+            if (!string.IsNullOrWhiteSpace(request.TmdbId))
+            {
+                var movieUrl = $"{TheIntroDbUrl}?tmdb_id={Uri.EscapeDataString(request.TmdbId)}";
+                sources.Add(Safe("TheIntroDB", () => FromTheIntroDbAsync(movieUrl, cancellationToken), cancellationToken));
+            }
+        }
+        else if (request.Season is null or <= 1 && (request.MalId != null || request.AniListId != null))
+        {
+            sources.Add(Safe("AniSkip", () => FromAniSkipAsync(request, cancellationToken), cancellationToken));
         }
 
-        if (!string.IsNullOrWhiteSpace(request.TmdbId) && request.Season != null)
+        if (!request.IsMovie && !string.IsNullOrWhiteSpace(request.TmdbId) && request.Season != null)
         {
             var url = $"{TheIntroDbUrl}?tmdb_id={Uri.EscapeDataString(request.TmdbId)}&season={request.Season}&episode={request.Episode}";
-            sources.Add(Safe("TheIntroDB", () => FromTheIntroDbAsync(url, cancellationToken)));
+            sources.Add(Safe("TheIntroDB", () => FromTheIntroDbAsync(url, cancellationToken), cancellationToken));
         }
 
-        if (!string.IsNullOrWhiteSpace(request.ImdbId) && request.Season != null)
+        if (!request.IsMovie && !string.IsNullOrWhiteSpace(request.ImdbId) && request.Season != null)
         {
             var url = $"{IntroDbUrl}?imdb_id={Uri.EscapeDataString(request.ImdbId)}&season={request.Season}&episode={request.Episode}";
-            sources.Add(Safe("IntroDB", () => FromIntroDbAsync(url, cancellationToken)));
+            sources.Add(Safe("IntroDB", () => FromIntroDbAsync(url, cancellationToken), cancellationToken));
         }
 
         var found = await Task.WhenAll(sources).ConfigureAwait(false);
-        return new RawSegments(
-            found.Select(source => source.Intro).FirstOrDefault(range => range != null),
-            found.Select(source => source.Recap).FirstOrDefault(range => range != null),
-            found.Select(source => source.Outro).FirstOrDefault(range => range != null));
+        var merged = new RawSegments(
+            found.Select(source => source.Segments.Intro).FirstOrDefault(range => range != null),
+            found.Select(source => source.Segments.Recap).FirstOrDefault(range => range != null),
+            found.Select(source => source.Segments.Outro).FirstOrDefault(range => range != null),
+            found.Select(source => source.Segments.Preview).FirstOrDefault(range => range != null));
+        return new LookupResult(
+            merged,
+            found.Any(source => source.TransientFailure),
+            found.Any(source => source.RateLimited));
     }
 
-    private async Task<RawSegments> Safe(string source, Func<Task<RawSegments>> lookup)
+    private async Task<ProviderResult> Safe(string source, Func<Task<RawSegments>> lookup, CancellationToken cancellationToken)
     {
         try
         {
-            return await lookup().ConfigureAwait(false);
+            return new ProviderResult(await lookup().ConfigureAwait(false), TransientFailure: false);
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException or InvalidOperationException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (HttpRequestException ex)
+        {
+            logger.LogDebug("[Mediarow] {Source} skip lookup failed ({ErrorType}, status={Status})", source, ex.GetType().Name, ex.StatusCode);
+            return new ProviderResult(RawSegments.Empty, TransientFailure: true, RateLimited: ex.StatusCode == HttpStatusCode.TooManyRequests);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or OperationCanceledException)
         {
             logger.LogDebug("[Mediarow] {Source} skip lookup failed ({ErrorType})", source, ex.GetType().Name);
-            return RawSegments.Empty;
+            return new ProviderResult(RawSegments.Empty, TransientFailure: true);
         }
     }
 
@@ -126,8 +367,28 @@ public class SkipSegmentService(
         if (string.IsNullOrWhiteSpace(malId) && aniList != null &&
             int.TryParse(request.AniListId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var anilistId))
         {
-            var mal = await aniList.GetMalIdAsync(anilistId, cancellationToken).ConfigureAwait(false);
-            malId = mal?.ToString(CultureInfo.InvariantCulture);
+            var malCacheKey = $"mediarow-skip:anilist-mal:{anilistId}";
+            if (cache.TryGetValue<CachedMalId>(malCacheKey, out var cachedMal) && cachedMal != null)
+            {
+                malId = cachedMal.MalId?.ToString(CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                using var malTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                malTimeout.CancelAfter(SourceTimeout);
+                int? mal;
+                try
+                {
+                    mal = await aniList.GetMalIdAsync(anilistId, malTimeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && malTimeout.IsCancellationRequested)
+                {
+                    throw new HttpRequestException("AniList MAL ID lookup timed out.", null, HttpStatusCode.GatewayTimeout);
+                }
+
+                cache.Set(malCacheKey, new CachedMalId(mal), mal.HasValue ? MalIdHitCacheTtl : MalIdMissCacheTtl);
+                malId = mal?.ToString(CultureInfo.InvariantCulture);
+            }
         }
 
         if (string.IsNullOrWhiteSpace(malId))
@@ -168,7 +429,8 @@ public class SkipSegmentService(
         }
 
         return new RawSegments(
-            Range(json.RootElement, "intro"), Range(json.RootElement, "recap"), Range(json.RootElement, "credits"));
+            Range(json.RootElement, "intro"), Range(json.RootElement, "recap"), Range(json.RootElement, "credits"),
+            Range(json.RootElement, "preview"));
     }
 
     private async Task<RawSegments> FromIntroDbAsync(string url, CancellationToken cancellationToken)
@@ -181,7 +443,8 @@ public class SkipSegmentService(
 
         return new RawSegments(
             Range(json.RootElement, "intro"), Range(json.RootElement, "recap"),
-            Range(json.RootElement, "outro") ?? Range(json.RootElement, "credits"));
+            Range(json.RootElement, "outro") ?? Range(json.RootElement, "credits"),
+            Range(json.RootElement, "preview"));
     }
 
     // Accepts {"start_ms":..,"end_ms":..} or an array of them.
@@ -219,30 +482,54 @@ public class SkipSegmentService(
 
     private async Task<JsonDocument?> GetJsonAsync(string url, CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(SourceTimeout);
-        using var client = httpClientFactory.CreateClient();
-        using var message = new HttpRequestMessage(HttpMethod.Get, url);
-        message.Headers.UserAgent.ParseAdd("Jellyfin-Mediarow");
-        message.Headers.Accept.ParseAdd("application/json");
-        using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        if (!OutboundHttpSecurity.TryValidateUri(url, out var initialUri))
         {
-            return null;
+            throw new HttpRequestException("Skip segment lookup targeted an invalid or blocked URL.");
         }
 
-        var payload = await OutboundHttpSecurity.ReadBoundedBytesAsync(
-            response.Content,
-            MaxResponseBytes,
+        using var client = httpClientFactory.CreateClient(OutboundHttpSecurity.ProbeClientName);
+        var (response, _) = await OutboundHttpSecurity.SendWithValidatedRedirectsAsync(
+            client,
+            initialUri,
+            (uri, _) =>
+            {
+                var message = new HttpRequestMessage(HttpMethod.Get, uri);
+                message.Headers.UserAgent.ParseAdd("Jellyfin-Mediarow");
+                message.Headers.Accept.ParseAdd("application/json");
+                return message;
+            },
             SourceTimeout,
-            timeout.Token).ConfigureAwait(false);
-        return JsonDocument.Parse(payload);
+            cancellationToken).ConfigureAwait(false);
+
+        using (response)
+        {
+            if (response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500)
+            {
+                throw new HttpRequestException($"Skip segment provider returned {(int)response.StatusCode}.", null, response.StatusCode);
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var payload = await OutboundHttpSecurity.ReadBoundedBytesAsync(
+                response.Content,
+                MaxResponseBytes,
+                SourceTimeout,
+                cancellationToken).ConfigureAwait(false);
+            return JsonDocument.Parse(payload);
+        }
     }
 
-    internal sealed record RawSegments((long Start, long? End)? Intro, (long Start, long? End)? Recap, (long Start, long? End)? Outro)
+    internal sealed record RawSegments(
+        (long Start, long? End)? Intro,
+        (long Start, long? End)? Recap,
+        (long Start, long? End)? Outro,
+        (long Start, long? End)? Preview = null)
     {
         public static readonly RawSegments Empty = new(null, null, null);
 
-        public bool IsEmpty => Intro == null && Recap == null && Outro == null;
+        public bool IsEmpty => Intro == null && Recap == null && Outro == null && Preview == null;
     }
 }

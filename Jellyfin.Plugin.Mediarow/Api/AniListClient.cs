@@ -13,6 +13,7 @@ namespace Jellyfin.Plugin.Mediarow.Api;
 public class AniListClient
 {
     private const string GraphQlEndpoint = "https://graphql.anilist.co";
+    private static readonly TimeSpan MalIdLookupTimeout = TimeSpan.FromSeconds(6);
 
     private readonly HttpClient _httpClient;
     private readonly ILogger<AniListClient> _logger;
@@ -75,10 +76,17 @@ public class AniListClient
     public virtual async Task<int?> GetMalIdAsync(int anilistId, CancellationToken cancellationToken = default)
     {
         const string query = "query ($id: Int) { Media(id: $id, type: ANIME) { id idMal } }";
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(MalIdLookupTimeout);
         try
         {
-            var response = await ExecuteQueryAsync<AniListMediaResponse>(query, new { id = anilistId }, cancellationToken);
+            var response = await ExecuteQueryAsync<AniListMediaResponse>(query, new { id = anilistId }, timeout.Token);
             return response?.Data?.Media?.IdMal;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeout.IsCancellationRequested)
+        {
+            _logger.LogDebug("[Mediarow] AniList: MAL ID lookup timed out for {Id}", anilistId);
+            throw new HttpRequestException("AniList MAL ID lookup timed out.", null, System.Net.HttpStatusCode.GatewayTimeout);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

@@ -120,6 +120,47 @@ public sealed class UserPreferenceStore
     public UserHomePreferences UnhideNextUp(Guid userId, IEnumerable<Guid> itemIds) =>
         UnhideScopedIds(userId, itemIds, p => p.HiddenNextUpIds);
 
+    /// <summary>
+    /// Drops deleted library item IDs from every user's Continue Watching and Next Up hide lists in one pass.
+    /// </summary>
+    public int RemoveHiddenIdsForAllUsers(ISet<Guid> removedIds)
+    {
+        if (removedIds == null || removedIds.Count == 0)
+        {
+            return 0;
+        }
+
+        string? json = null;
+        long version = 0;
+        int totalRemoved = 0;
+        lock (_syncRoot)
+        {
+            foreach (UserHomePreferences prefs in _preferences.Values)
+            {
+                int removed = prefs.HiddenContinueWatchingIds.RemoveAll(removedIds.Contains)
+                    + prefs.HiddenNextUpIds.RemoveAll(removedIds.Contains);
+                if (removed > 0)
+                {
+                    prefs.UpdatedUtc = DateTime.UtcNow;
+                    totalRemoved += removed;
+                }
+            }
+
+            if (totalRemoved > 0)
+            {
+                json = JsonSerializer.Serialize(_preferences, WriteOptions);
+                version = ++_version;
+            }
+        }
+
+        if (json != null)
+        {
+            Save(json, version);
+        }
+
+        return totalRemoved;
+    }
+
     private UserHomePreferences HideScopedIds(Guid userId, IEnumerable<Guid> itemIds, Func<UserHomePreferences, List<Guid>> selector, int maxCount)
     {
         var ids = itemIds.Where(id => id != Guid.Empty).Distinct().ToArray();

@@ -1487,6 +1487,340 @@
         console.debug('Mediarow: player skin unavailable', error);
     }
 
+    function findActiveSkipSegment(segments, currentTicks, dismissed, hideBeforeEndTicks) {
+        if (!segments || !segments.length || !(currentTicks >= 0)) {
+            return null;
+        }
+        var active = null;
+        for (var i = 0; i < segments.length; i++) {
+            var seg = segments[i];
+            if (!seg) {
+                continue;
+            }
+            var rawType = String(seg.Type || seg.type || '').toLowerCase();
+            if (rawType !== 'intro' && rawType !== 'recap' && rawType !== 'preview') {
+                continue;
+            }
+            var startTicks = Number(seg.StartTicks !== undefined ? seg.StartTicks : seg.startTicks);
+            var endTicks = Number(seg.EndTicks !== undefined ? seg.EndTicks : seg.endTicks);
+            if (!(startTicks >= 0) || !(endTicks > startTicks)) {
+                continue;
+            }
+            var key = rawType + ':' + startTicks + ':' + endTicks;
+            if (dismissed && dismissed[key]) {
+                if (currentTicks < startTicks - 50000000) {
+                    delete dismissed[key];
+                }
+                continue;
+            }
+            if (!active && currentTicks >= startTicks && currentTicks < endTicks) {
+                // Like Intro Skipper's SkipButtonVisibleSeconds: hide N seconds before the end, but show for at least 5 s.
+                var cutoff = hideBeforeEndTicks > 0 ? Math.max(startTicks + 50000000, endTicks - hideBeforeEndTicks) : endTicks;
+                active = {
+                    type: rawType,
+                    label: rawType === 'recap' ? 'Skip Recap' : (rawType === 'preview' ? 'Skip Preview' : 'Skip Intro'),
+                    startTicks: startTicks,
+                    endTicks: endTicks,
+                    key: key,
+                    inTail: currentTicks >= cutoff
+                };
+            }
+        }
+        return active;
+    }
+
+    // Netflix keeps Skip Intro / Skip Recap visible for the full segment instead of hiding after a few seconds.
+    function watchSkipIntroButton() {
+        if (!window.getComputedStyle || !document.documentElement) {
+            return;
+        }
+        var skinActive = !!getComputedStyle(document.documentElement).getPropertyValue('--mediarow-player-skin').trim();
+
+        var activeItemId = null;
+        var loadedSegments = [];
+        var dismissed = {};
+        var fallbackContainer = null;
+        var playerSettings = {
+            SkipButtonHideBeforeEndSeconds: 0,
+            AutoSkipIntro: false,
+            AutoSkipRecap: false,
+            DeferSkipButtonToIntroSkipper: true,
+            IntroSkipperManagesSkipButton: false
+        };
+
+        function syncDeferredClass() {
+            var deferred = deferToIntroSkipper();
+            if (document.documentElement.classList) {
+                document.documentElement.classList.toggle('mediarowSkipDeferred', deferred);
+            }
+            return deferred;
+        }
+
+        function loadPlayerSettings() {
+            var apiClient = getApiClient();
+            if (!apiClient || typeof apiClient.getJSON !== 'function') {
+                return;
+            }
+            Promise.resolve(apiClient.getJSON(apiClient.getUrl('Mediarow/Home/PlayerSettings'))).then(function (response) {
+                if (response && typeof response === 'object') {
+                    playerSettings = response;
+                    syncDeferredClass();
+                }
+            }, function () {
+                // Keep defaults when the endpoint is unavailable.
+            });
+        }
+
+        // Intro Skipper manages the button through its File Transformation patch or its skip-button CSS.
+        function deferToIntroSkipper() {
+            if (playerSettings.DeferSkipButtonToIntroSkipper === false) {
+                return false;
+            }
+            if (playerSettings.IntroSkipperManagesSkipButton === true) {
+                return true;
+            }
+            return !!getComputedStyle(document.documentElement).getPropertyValue('--skip-hide-duration').trim();
+        }
+
+        function setTailHidden(hidden) {
+            Array.prototype.slice.call(document.querySelectorAll('.skip-button, .skip-button-container')).forEach(function (el) {
+                if (el.getAttribute && el.getAttribute('data-mediarow-skip-fallback') === 'true') {
+                    return;
+                }
+                if (hidden) {
+                    el.setAttribute('data-mediarow-skip-tail', 'true');
+                } else if (el.removeAttribute) {
+                    el.removeAttribute('data-mediarow-skip-tail');
+                }
+            });
+        }
+
+        function getPlayingItemId() {
+            var pm = window.playbackManager;
+            if (!pm) {
+                return null;
+            }
+            try {
+                if (typeof pm.currentItem === 'function') {
+                    var item = pm.currentItem();
+                    if (item && item.Id) {
+                        return item.Id;
+                    }
+                }
+                if (pm._currentPlayer && pm._currentPlayer._currentPlayOptions && pm._currentPlayer._currentPlayOptions.item) {
+                    return pm._currentPlayer._currentPlayOptions.item.Id || null;
+                }
+            } catch (error) {
+                return null;
+            }
+            return null;
+        }
+
+        function removeFallback() {
+            if (fallbackContainer && fallbackContainer.parentNode) {
+                fallbackContainer.parentNode.removeChild(fallbackContainer);
+            }
+            fallbackContainer = null;
+        }
+
+        function clearNativeKeepVisible() {
+            if (!document || !document.querySelectorAll) {
+                return;
+            }
+            Array.prototype.slice.call(document.querySelectorAll('[data-mediarow-keep-visible="true"]')).forEach(function (el) {
+                if (el.removeAttribute) {
+                    el.removeAttribute('data-mediarow-keep-visible');
+                }
+            });
+        }
+
+        function seekToTicks(ticks, video) {
+            var pm = window.playbackManager;
+            if (pm && typeof pm.seek === 'function') {
+                try {
+                    pm.seek(ticks);
+                    return;
+                } catch (error) {
+                    // Fall back to direct HTML5 video seek below.
+                }
+            }
+            if (video && typeof video.currentTime === 'number') {
+                video.currentTime = ticks / 10000000;
+            }
+        }
+
+        function findNativeSkipButton() {
+            if (!document || !document.querySelectorAll) {
+                return null;
+            }
+            var buttons = Array.prototype.slice.call(document.querySelectorAll('.skip-button'));
+            for (var i = 0; i < buttons.length; i++) {
+                var button = buttons[i];
+                if (button && button.getAttribute && button.getAttribute('data-mediarow-skip-fallback') !== 'true') {
+                    return button;
+                }
+            }
+            return null;
+        }
+
+        function ensureFallbackButton(active, video) {
+            if (!document || !document.body) {
+                return;
+            }
+            if (!fallbackContainer || !isAttached(fallbackContainer)) {
+                fallbackContainer = document.createElement('div');
+                fallbackContainer.className = 'skip-button-container mediarowSkipButtonContainer';
+                var button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'skip-button emby-button';
+                button.setAttribute('data-mediarow-skip-fallback', 'true');
+                fallbackContainer.appendChild(button);
+                document.body.appendChild(fallbackContainer);
+            }
+            var btn = fallbackContainer.querySelector('button');
+            if (btn) {
+                if (btn.textContent !== active.label) {
+                    btn.textContent = active.label;
+                }
+                btn.onclick = function () {
+                    dismissed[active.key] = true;
+                    removeFallback();
+                    seekToTicks(active.endTicks, video);
+                };
+            }
+        }
+
+        function loadSegmentsForItem(itemId) {
+            var apiClient = getApiClient();
+            if (!apiClient || typeof apiClient.getJSON !== 'function') {
+                return;
+            }
+            var url = apiClient.getUrl('MediaSegments/' + encodeURIComponent(itemId));
+            Promise.resolve(apiClient.getJSON(url)).then(function (response) {
+                if (activeItemId !== itemId) {
+                    return;
+                }
+                var items = (response && (response.Items || response.items)) || [];
+                loadedSegments = Array.isArray(items) ? items : [];
+            }, function () {
+                if (activeItemId === itemId) {
+                    loadedSegments = [];
+                }
+            });
+        }
+
+        if (document && document.addEventListener) {
+            document.addEventListener('click', function (event) {
+                var target = event && event.target;
+                var button = findAncestor(target, 'skip-button');
+                if (button && button.getAttribute && button.getAttribute('data-mediarow-skip-fallback') !== 'true') {
+                    var video = document.querySelector('video');
+                    if (video) {
+                        var currentTicks = Math.floor((video.currentTime || 0) * 10000000);
+                        var current = findActiveSkipSegment(loadedSegments, currentTicks, null);
+                        if (current) {
+                            dismissed[current.key] = true;
+                        }
+                    }
+                    clearNativeKeepVisible();
+                    removeFallback();
+                }
+            }, true);
+        }
+
+        setInterval(function () {
+            var video = document && document.querySelector ? document.querySelector('video') : null;
+            var itemId = video ? getPlayingItemId() : null;
+            if (!video || !itemId) {
+                activeItemId = null;
+                loadedSegments = [];
+                dismissed = {};
+                clearNativeKeepVisible();
+                setTailHidden(false);
+                removeFallback();
+                return;
+            }
+
+            if (itemId !== activeItemId) {
+                activeItemId = itemId;
+                loadedSegments = [];
+                dismissed = {};
+                clearNativeKeepVisible();
+                setTailHidden(false);
+                removeFallback();
+                loadPlayerSettings();
+                loadSegmentsForItem(itemId);
+                return;
+            }
+
+            var deferred = syncDeferredClass();
+            if (!loadedSegments.length) {
+                return;
+            }
+
+            var hideTicks = deferred ? 0 : Math.max(0, Number(playerSettings.SkipButtonHideBeforeEndSeconds) || 0) * 10000000;
+            var currentTicks = Math.floor((video.currentTime || 0) * 10000000);
+            var active = findActiveSkipSegment(loadedSegments, currentTicks, dismissed, hideTicks);
+            if (!active) {
+                clearNativeKeepVisible();
+                setTailHidden(false);
+                removeFallback();
+                return;
+            }
+
+            if (!active.inTail && ((active.type === 'intro' && playerSettings.AutoSkipIntro === true) ||
+                (active.type === 'recap' && playerSettings.AutoSkipRecap === true))) {
+                dismissed[active.key] = true;
+                clearNativeKeepVisible();
+                removeFallback();
+                seekToTicks(active.endTicks, video);
+                return;
+            }
+
+            if (deferred || !skinActive) {
+                // Intro Skipper (or Jellyfin's stock player) owns the button's timing and style.
+                clearNativeKeepVisible();
+                setTailHidden(false);
+                removeFallback();
+                return;
+            }
+
+            if (active.inTail) {
+                clearNativeKeepVisible();
+                removeFallback();
+                setTailHidden(true);
+                return;
+            }
+            setTailHidden(false);
+
+            var nativeButton = findNativeSkipButton();
+            if (nativeButton) {
+                removeFallback();
+                if (nativeButton.classList) {
+                    nativeButton.classList.remove('hide');
+                    nativeButton.classList.remove('skip-button-hidden');
+                }
+                nativeButton.setAttribute('data-mediarow-keep-visible', 'true');
+                var nativeContainer = findAncestor(nativeButton, 'skip-button-container');
+                if (nativeContainer) {
+                    if (nativeContainer.classList) {
+                        nativeContainer.classList.remove('hide');
+                        nativeContainer.classList.remove('skip-button-hidden');
+                    }
+                    nativeContainer.setAttribute('data-mediarow-keep-visible', 'true');
+                }
+            } else {
+                ensureFallbackButton(active, video);
+            }
+        }, 250);
+    }
+
+    try {
+        watchSkipIntroButton();
+    } catch (error) {
+        console.debug('Mediarow: skip intro keeper unavailable', error);
+    }
+
     var attempts = 0;
     retryTimer = setInterval(function () {
         attempts++;
@@ -1748,6 +2082,102 @@
         return '';
     }
 
+    var HOME_SECTION_DEFAULTS = [
+        'smalllibrarytiles', 'resume', 'resumeaudio', 'resumebook',
+        'livetv', 'nextup', 'latestmedia', 'none'
+    ];
+    var HOME_SECTION_SLOTS = 10;
+    var homeSectionPrefs = null;
+    var homeSectionPrefsUserId = null;
+    var homeSectionPrefsInFlight = false;
+
+    function primeHomeSectionPrefs() {
+        var apiClient = getApiClient();
+        if (!apiClient || typeof apiClient.getDisplayPreferences !== 'function') {
+            return;
+        }
+        var userId = getUserId(apiClient);
+        if (!userId) {
+            return;
+        }
+        if (homeSectionPrefsUserId === userId && (homeSectionPrefs || homeSectionPrefsInFlight)) {
+            return;
+        }
+
+        homeSectionPrefsUserId = userId;
+        homeSectionPrefs = null;
+        homeSectionPrefsInFlight = true;
+        Promise.resolve().then(function () {
+            return apiClient.getDisplayPreferences('usersettings', userId, 'emby');
+        }).then(function (prefs) {
+            if (homeSectionPrefsUserId !== userId) {
+                return;
+            }
+            homeSectionPrefs = (prefs && prefs.CustomPrefs) || {};
+            homeSectionPrefsInFlight = false;
+        }, function () {
+            if (homeSectionPrefsUserId === userId) {
+                homeSectionPrefsInFlight = false;
+            }
+        });
+    }
+
+    function getSectionSlotIndex(section) {
+        if (!section) {
+            return null;
+        }
+        var classes = String(section.className || '').trim().split(/\s+/);
+        for (var i = 0; i < classes.length; i++) {
+            var match = /^section(\d+)$/.exec(classes[i]);
+            if (match) {
+                return parseInt(match[1], 10);
+            }
+        }
+        return null;
+    }
+
+    function nativeRowKindFromPreferences(section) {
+        var container = findAncestor(section, 'homeSectionsContainer');
+        if (!container) {
+            return null;
+        }
+        var index = getSectionSlotIndex(section);
+        if (index === null) {
+            return null;
+        }
+
+        primeHomeSectionPrefs();
+        if (!homeSectionPrefs) {
+            return null;
+        }
+
+        var types = [];
+        for (var i = 0; i < HOME_SECTION_SLOTS; i++) {
+            var raw = homeSectionPrefs['homesection' + i] || HOME_SECTION_DEFAULTS[i] || '';
+            if (raw === 'folders') {
+                raw = HOME_SECTION_DEFAULTS[0];
+            }
+            types.push(String(raw).toLowerCase());
+        }
+        // TV layout prepends a library tiles slot (producing .section10) when none was configured.
+        if (container.querySelector && container.querySelector('.section10') &&
+            types.indexOf('smalllibrarytiles') === -1 && types.indexOf('librarybuttons') === -1) {
+            types.unshift('smalllibrarytiles');
+        }
+
+        var type = types[index];
+        if (!type || type === 'none') {
+            return null;
+        }
+        if (type === 'resume' || type === 'resumeaudio' || type === 'resumebook') {
+            return 'continueWatching';
+        }
+        if (type === 'nextup') {
+            return 'nextUp';
+        }
+        return 'other';
+    }
+
     function classifyCardSection(card) {
         if (!card) {
             return null;
@@ -1781,36 +2211,49 @@
 
         if (sectionClasses.indexOf(' nextupsection ') !== -1 ||
             sectionClasses.indexOf(' nextup ') !== -1 ||
-            sectionAttr === 'nextup' ||
-            linkHref.indexOf('type=nextup') !== -1 ||
-            linkHref.indexOf('/nextup') !== -1 ||
-            titleText.indexOf('next up') !== -1) {
+            sectionAttr === 'nextup') {
             return 'nextUp';
         }
 
         if (sectionClasses.indexOf(' resumesection ') !== -1 ||
             sectionClasses.indexOf(' continuewatching ') !== -1 ||
             sectionAttr === 'resume' ||
-            sectionAttr === 'continuewatching' ||
-            titleText.indexOf('continue watching') !== -1) {
+            sectionAttr === 'continuewatching') {
             return 'continueWatching';
         }
 
         // Home Screen Sections stamps data-page on all its rows including Recently Added;
-        // do not fall through to the playback-monitor heuristic for those.
+        // do not fall through to native slot/monitor heuristics for those.
         if (section.getAttribute && section.getAttribute('data-page') !== null) {
             return null;
         }
 
+        // Authoritative user homesection{N} config works across every UI language and TV layout.
+        var configured = nativeRowKindFromPreferences(section);
+        if (configured === 'continueWatching' || configured === 'nextUp') {
+            return configured;
+        }
+        if (configured === 'other') {
+            return null;
+        }
+
+        if (linkHref.indexOf('type=nextup') !== -1 ||
+            linkHref.indexOf('/nextup') !== -1 ||
+            titleText.indexOf('next up') !== -1) {
+            return 'nextUp';
+        }
+
+        if (titleText.indexOf('continue watching') !== -1) {
+            return 'continueWatching';
+        }
+
         // Localized Jellyfin Web fallback: only Continue Watching and Next Up attach
         // data-monitor="videoplayback,markplayed" to their Home itemsContainer.
+        // Per-card playback progress separates Continue Watching from Next Up (even on TV layouts without links).
         var itemsContainer = findAncestor(card, 'itemsContainer');
         var monitor = normalizeMenuText(itemsContainer && itemsContainer.getAttribute && itemsContainer.getAttribute('data-monitor'));
         if (monitor.indexOf('videoplayback') !== -1 && monitor.indexOf('markplayed') !== -1) {
-            if (posTicks > 0 || hasProgress || !sectionLink) {
-                return 'continueWatching';
-            }
-            return 'nextUp';
+            return (posTicks > 0 || hasProgress) ? 'continueWatching' : 'nextUp';
         }
 
         return null;
@@ -1886,7 +2329,7 @@
 
     // Waits for server confirmation before hiding the card and showing the confirmation toast
     // so a failed request never claims the title was removed.
-    function hideFromHomeSurface(apiClient, item, sourceCard, sectionKind) {
+    function hideFromHomeSurface(apiClient, item, sourceCard, sectionKind, silent) {
         var isNextUp = sectionKind === 'nextUp';
         var surfaceLabel = isNextUp ? 'Next Up' : 'Continue Watching';
         var name = (item && item.Name) || 'This title';
@@ -1896,13 +2339,37 @@
             if (!isNextUp && typeof removeFromContinueWatchingRow === 'function') {
                 removeFromContinueWatchingRow(apiClient, item.Id);
             }
-            showToast('Removed ' + name + ' from ' + surfaceLabel + '.');
+            if (!silent) {
+                showToast('Removed ' + name + ' from ' + surfaceLabel + '.');
+            }
             return true;
         }, function (error) {
             console.warn('Mediarow could not remove from ' + surfaceLabel, error);
-            showToast('Could not remove ' + name + ' from ' + surfaceLabel + '. Try again.');
+            if (!silent) {
+                showToast('Could not remove ' + name + ' from ' + surfaceLabel + '. Try again.');
+            }
             return false;
         });
+    }
+
+    function escapeHtmlAttr(value) {
+        return String(value || '')
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+    }
+
+    function isJellyfinEnhancedHandlingHomeRemoval(scroller) {
+        var je = window && window.JellyfinEnhanced;
+        if (je && je.currentSettings && je.currentSettings.removeContinueWatchingEnabled === true) {
+            return true;
+        }
+        if (scroller && scroller.querySelector &&
+            scroller.querySelector('[data-id="remove-continue-watching"], [data-id="je-multiselect-remove"]')) {
+            return true;
+        }
+        return false;
     }
 
     function closeActionSheetIfOpen(sheet) {
@@ -1930,35 +2397,230 @@
     }
 
     function createActionSheetRemoveItem(label, actionId, dataId, itemId, sectionKind, sampleItem, onClick) {
-        var button = document.createElement('button');
-        button.type = 'button';
-        button.setAttribute('is', 'emby-button');
         var baseClass = (sampleItem && sampleItem.className)
             ? String(sampleItem.className).replace(/\bselected\b/g, '').replace(/\s+/g, ' ').trim()
             : 'listItem listItem-button actionSheetMenuItem emby-button';
-        button.className = baseClass || 'listItem listItem-button actionSheetMenuItem emby-button';
-        button.setAttribute('data-id', dataId);
+        baseClass = baseClass || 'listItem listItem-button actionSheetMenuItem emby-button';
+
+        // Parse via innerHTML when supported so Jellyfin's customized built-in <button is="emby-button">
+        // upgrades natively with ripple; fall back to createElement in minimal test DOMs.
+        var button = null;
+        var tmp = document.createElement('div');
+        if (tmp && typeof tmp.innerHTML !== 'undefined') {
+            try {
+                tmp.innerHTML =
+                    '<button is="emby-button" type="button" class="' + escapeHtmlAttr(baseClass) + '" data-id="' + escapeHtmlAttr(dataId) + '">' +
+                    '<span class="actionsheetMenuItemIcon listItemIcon listItemIcon-transparent material-icons remove_circle_outline" aria-hidden="true"></span>' +
+                    '<div class="listItemBody actionsheetListItemBody"><div class="listItemBodyText actionSheetItemText"></div></div>' +
+                    '</button>';
+                button = tmp.firstElementChild || null;
+            } catch (error) {
+                button = null;
+            }
+        }
+
+        if (button) {
+            var parsedText = button.querySelector ? button.querySelector('.actionSheetItemText') : null;
+            if (parsedText) {
+                parsedText.textContent = label;
+            }
+        } else {
+            button = document.createElement('button');
+            button.type = 'button';
+            button.setAttribute('is', 'emby-button');
+            button.className = baseClass;
+            button.setAttribute('data-id', dataId);
+
+            var icon = document.createElement('span');
+            icon.className = 'actionsheetMenuItemIcon listItemIcon listItemIcon-transparent material-icons remove_circle_outline';
+            icon.setAttribute('aria-hidden', 'true');
+            button.appendChild(icon);
+
+            var body = document.createElement('div');
+            body.className = 'listItemBody actionsheetListItemBody';
+            var text = document.createElement('div');
+            text.className = 'listItemBodyText actionSheetItemText';
+            text.textContent = label;
+            body.appendChild(text);
+            button.appendChild(body);
+        }
+
         button.setAttribute('data-mediarow-action', actionId);
-        button.setAttribute('data-mediarow-item-id', itemId);
-        button.setAttribute('data-mediarow-surface', sectionKind);
+        if (itemId) {
+            button.setAttribute('data-mediarow-item-id', itemId);
+        }
+        if (sectionKind) {
+            button.setAttribute('data-mediarow-surface', sectionKind);
+        }
 
-        var icon = document.createElement('span');
-        icon.className = 'actionsheetMenuItemIcon listItemIcon listItemIcon-transparent material-icons remove_circle_outline';
-        icon.setAttribute('aria-hidden', 'true');
-        button.appendChild(icon);
-
-        var body = document.createElement('div');
-        body.className = 'listItemBody actionsheetListItemBody';
-        var text = document.createElement('div');
-        text.className = 'listItemBodyText actionSheetItemText';
-        text.textContent = label;
-        body.appendChild(text);
-        button.appendChild(body);
-
-        button.addEventListener('click', function () {
-            onClick();
+        button.addEventListener('click', function (event) {
+            onClick(event);
         });
         return button;
+    }
+
+    function collectSelectedRemovableCards() {
+        if (!document || !document.querySelectorAll) {
+            return [];
+        }
+        var checks = Array.prototype.slice.call(document.querySelectorAll('.chkItemSelect'));
+        var targets = [];
+        var seen = {};
+        for (var i = 0; i < checks.length; i++) {
+            var chk = checks[i];
+            if (!chk || !chk.checked) {
+                continue;
+            }
+            var card = findCardForElement(chk);
+            var itemId = extractCardItemId(card);
+            if (!itemId || seen[itemId]) {
+                continue;
+            }
+            var sectionKind = classifyCardSection(card);
+            if (sectionKind === 'continueWatching' || sectionKind === 'nextUp') {
+                seen[itemId] = true;
+                targets.push({
+                    itemId: itemId,
+                    sectionKind: sectionKind,
+                    card: card,
+                    name: extractCardTitle(card) || 'This title'
+                });
+            }
+        }
+        return targets;
+    }
+
+    function exitSelectionMode() {
+        try {
+            var closeBtn = document && document.querySelector ? document.querySelector('.btnCloseSelectionPanel') : null;
+            if (closeBtn && typeof closeBtn.click === 'function') {
+                closeBtn.click();
+            }
+        } catch (error) {
+            // Best effort only.
+        }
+    }
+
+    var activeMultiRemoveClose = null;
+
+    function confirmMultiRemove(targets) {
+        return new Promise(function (resolve) {
+            if (activeMultiRemoveClose) {
+                activeMultiRemoveClose(false);
+            }
+            if (!document || !document.body) {
+                resolve(true);
+                return;
+            }
+
+            var overlay = document.createElement('div');
+            overlay.className = 'mediarowMultiRemoveConfirm';
+            overlay.style.cssText = 'position:fixed;inset:0;z-index:1000001;background:rgba(0,0,0,0.75);display:flex;align-items:center;justify-content:center;padding:16px;';
+
+            var dialog = document.createElement('div');
+            dialog.style.cssText = 'background:#1b1b1f;border:1px solid rgba(255,255,255,0.14);border-radius:10px;padding:22px;max-width:440px;width:100%;color:#fff;max-height:80vh;display:flex;flex-direction:column;';
+
+            var title = document.createElement('h3');
+            title.textContent = 'Remove ' + targets.length + ' items from Home?';
+            title.style.cssText = 'margin:0 0 14px 0;font-size:18px;font-weight:600;';
+            dialog.appendChild(title);
+
+            var list = document.createElement('div');
+            list.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin:0 0 18px 0;overflow-y:auto;';
+            for (var i = 0; i < targets.length; i++) {
+                var row = document.createElement('div');
+                row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px;padding:8px 10px;background:rgba(255,255,255,0.06);border-radius:6px;';
+                var nameSpan = document.createElement('span');
+                nameSpan.textContent = targets[i].name;
+                nameSpan.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+                var badge = document.createElement('span');
+                badge.textContent = targets[i].sectionKind === 'nextUp' ? 'Next Up' : 'Continue Watching';
+                badge.style.cssText = 'flex:0 0 auto;font-size:12px;color:rgba(255,255,255,0.7);background:rgba(255,255,255,0.08);padding:2px 8px;border-radius:10px;white-space:nowrap;';
+                row.appendChild(nameSpan);
+                row.appendChild(badge);
+                list.appendChild(row);
+            }
+            dialog.appendChild(list);
+
+            var buttons = document.createElement('div');
+            buttons.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;';
+            var cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'emby-button mediarowMultiRemoveCancel';
+            cancelBtn.textContent = 'Cancel';
+            cancelBtn.style.cssText = 'background:rgba(255,255,255,0.12);border:none;color:#fff;padding:8px 18px;border-radius:6px;cursor:pointer;';
+            var okBtn = document.createElement('button');
+            okBtn.type = 'button';
+            okBtn.className = 'emby-button mediarowMultiRemoveOk';
+            okBtn.textContent = 'Remove';
+            okBtn.style.cssText = 'background:#c93b3b;border:none;color:#fff;padding:8px 18px;border-radius:6px;cursor:pointer;font-weight:600;';
+            buttons.appendChild(cancelBtn);
+            buttons.appendChild(okBtn);
+            dialog.appendChild(buttons);
+
+            function close(result) {
+                if (activeMultiRemoveClose === close) {
+                    activeMultiRemoveClose = null;
+                }
+                if (overlay.parentNode) {
+                    overlay.parentNode.removeChild(overlay);
+                }
+                if (document.removeEventListener) {
+                    document.removeEventListener('keydown', onKeyDown);
+                }
+                resolve(result);
+            }
+
+            function onKeyDown(event) {
+                if (event && event.key === 'Escape') {
+                    close(false);
+                }
+            }
+
+            activeMultiRemoveClose = close;
+            cancelBtn.addEventListener('click', function () { close(false); });
+            okBtn.addEventListener('click', function () { close(true); });
+            overlay.addEventListener('click', function (event) {
+                if (event && event.target === overlay) {
+                    close(false);
+                }
+            });
+            if (document.addEventListener) {
+                document.addEventListener('keydown', onKeyDown);
+            }
+
+            overlay.appendChild(dialog);
+            document.body.appendChild(overlay);
+            if (typeof okBtn.focus === 'function') {
+                okBtn.focus();
+            }
+        });
+    }
+
+    function performMultiRemove(apiClient, targets) {
+        var removedTargets = [];
+        var chain = Promise.resolve();
+        targets.forEach(function (target) {
+            chain = chain.then(function () {
+                return hideFromHomeSurface(apiClient, { Id: target.itemId, Name: target.name }, target.card, target.sectionKind, true)
+                    .then(function (ok) {
+                        if (ok) {
+                            removedTargets.push(target);
+                        }
+                    });
+            });
+        });
+        return chain.then(function () {
+            if (removedTargets.length > 0) {
+                exitSelectionMode();
+                showToast(removedTargets.length === 1
+                    ? 'Removed ' + removedTargets[0].name + ' from ' + (removedTargets[0].sectionKind === 'nextUp' ? 'Next Up' : 'Continue Watching') + '.'
+                    : 'Removed ' + removedTargets.length + ' items.');
+            } else {
+                showToast('Could not remove selected items. Try again.');
+            }
+            return removedTargets.length;
+        });
     }
 
     function fitActionSheetWidth(sheet) {
@@ -2049,6 +2711,7 @@
         var MENU_CONTEXT_TTL_MS = 15000;
         var pendingMenuContext = null;
         var hasInjectedMenuItem = false;
+        var rafScheduled = false;
 
         function captureFromCard(card) {
             var sectionKind = classifyCardSection(card);
@@ -2057,17 +2720,34 @@
                 pendingMenuContext = null;
                 return;
             }
+            var mediarowRow = findAncestor(card, 'mediarowHomeRow');
             pendingMenuContext = {
                 itemId: itemId,
                 name: extractCardTitle(card),
                 card: card,
+                isMediarowVirtualRow: !!(mediarowRow && mediarowRow.getAttribute && mediarowRow.getAttribute('data-mediarow-section') === 'Mediarow_ContinueWatching'),
                 sectionKind: (sectionKind === 'continueWatching' || sectionKind === 'nextUp') ? sectionKind : null,
                 capturedAt: Date.now()
             };
         }
 
+        function scheduleRafEnhance() {
+            if (rafScheduled) {
+                return;
+            }
+            if (window && typeof window.requestAnimationFrame === 'function') {
+                rafScheduled = true;
+                window.requestAnimationFrame(function () {
+                    rafScheduled = false;
+                    enhanceOpenActionSheets();
+                });
+            } else {
+                enhanceOpenActionSheets();
+            }
+        }
+
         function scheduleEnhanceChecks() {
-            setTimeout(enhanceOpenActionSheets, 0);
+            scheduleRafEnhance();
             setTimeout(enhanceOpenActionSheets, 60);
             setTimeout(enhanceOpenActionSheets, 250);
         }
@@ -2077,7 +2757,7 @@
                 return;
             }
             var existingButtons = Array.prototype.slice.call(
-                scroller.querySelectorAll('[data-mediarow-action="remove-continue-watching"], [data-mediarow-action="remove-next-up"]')
+                scroller.querySelectorAll('[data-mediarow-action="remove-continue-watching"], [data-mediarow-action="remove-next-up"], [data-mediarow-action="multiselect-remove"]')
             );
             existingButtons.forEach(function (button) {
                 if (button && button.parentNode) {
@@ -2085,6 +2765,115 @@
                 }
             });
             hasInjectedMenuItem = false;
+        }
+
+        function multiSelectRemoveLabel(targets) {
+            var hasCw = false;
+            var hasNextUp = false;
+            for (var i = 0; i < targets.length; i++) {
+                if (targets[i].sectionKind === 'nextUp') {
+                    hasNextUp = true;
+                } else {
+                    hasCw = true;
+                }
+            }
+            if (hasCw && !hasNextUp) {
+                return 'Remove from Continue Watching';
+            }
+            if (hasNextUp && !hasCw) {
+                return 'Remove from Next Up';
+            }
+            return 'Remove from Home';
+        }
+
+        function enhanceMultiSelectSheet(sheet, scroller) {
+            var singleExisting = scroller.querySelector(
+                '[data-mediarow-action="remove-continue-watching"], [data-mediarow-action="remove-next-up"]'
+            );
+            if (singleExisting && singleExisting.parentNode) {
+                singleExisting.parentNode.removeChild(singleExisting);
+            }
+
+            if (isJellyfinEnhancedHandlingHomeRemoval(scroller)) {
+                removeExistingInjectedButtons(scroller);
+                return false;
+            }
+
+            var targets = collectSelectedRemovableCards();
+            if (!targets.length) {
+                removeExistingInjectedButtons(scroller);
+                return false;
+            }
+
+            var apiClient = getApiClient();
+            if (!apiClient || !getUserId(apiClient)) {
+                return false;
+            }
+
+            var existingMulti = scroller.querySelector('[data-mediarow-action="multiselect-remove"]');
+            if (existingMulti) {
+                var existingText = existingMulti.querySelector ? existingMulti.querySelector('.actionSheetItemText') : null;
+                var updatedLabel = multiSelectRemoveLabel(targets);
+                if (existingText && existingText.textContent !== updatedLabel) {
+                    existingText.textContent = updatedLabel;
+                    fitActionSheetWidth(sheet);
+                }
+                return true;
+            }
+
+            var sampleItem = scroller.querySelector('.actionSheetMenuItem, [role="menuitem"]');
+            if (!sampleItem) {
+                return false;
+            }
+
+            var multiBtn = createActionSheetRemoveItem(
+                multiSelectRemoveLabel(targets),
+                'multiselect-remove',
+                'mediarow-multiselect-remove',
+                '',
+                '',
+                sampleItem,
+                function (event) {
+                    var current = collectSelectedRemovableCards();
+                    if (!current.length) {
+                        exitSelectionMode();
+                        return;
+                    }
+                    if (current.length > 1) {
+                        if (event && typeof event.preventDefault === 'function') {
+                            event.preventDefault();
+                        }
+                        if (event && typeof event.stopPropagation === 'function') {
+                            event.stopPropagation();
+                        }
+                        closeActionSheetIfOpen(sheet);
+                        confirmMultiRemove(current).then(function (confirmed) {
+                            if (confirmed) {
+                                performMultiRemove(apiClient, current);
+                            }
+                        });
+                        return;
+                    }
+                    setTimeout(function () {
+                        closeActionSheetIfOpen(sheet);
+                    }, 80);
+                    performMultiRemove(apiClient, current);
+                }
+            );
+
+            var anchor = scroller.querySelector('[data-id="refresh"], [data-id="markunplayed"], [data-id="markplayed"]');
+            if (anchor && anchor.parentNode) {
+                if (anchor.nextSibling) {
+                    anchor.parentNode.insertBefore(multiBtn, anchor.nextSibling);
+                } else {
+                    anchor.parentNode.appendChild(multiBtn);
+                }
+            } else {
+                scroller.appendChild(multiBtn);
+            }
+            fitActionSheetWidth(sheet);
+            hasInjectedMenuItem = true;
+            return true;
         }
 
         function enhanceOpenActionSheets() {
@@ -2099,6 +2888,11 @@
                 return false;
             }
 
+            // Touch / long-press multi-select sheet exposes Select All.
+            if (scroller.querySelector('[data-id="selectall"]')) {
+                return enhanceMultiSelectSheet(sheet, scroller);
+            }
+
             var mediaItemAction = scroller.querySelector(
                 '[data-id="playallfromhere"], [data-id="resume"], [data-id="play"], [data-id="delete"]'
             );
@@ -2109,6 +2903,13 @@
             }
 
             if (!pendingMenuContext) {
+                // If Jellyfin Enhanced injected its own button after ours, strip ours to avoid duplicates.
+                if (hasInjectedMenuItem && isJellyfinEnhancedHandlingHomeRemoval(scroller)) {
+                    var injected = scroller.querySelector('[data-mediarow-action="remove-continue-watching"], [data-mediarow-action="remove-next-up"]');
+                    if (injected && injected.getAttribute && injected.getAttribute('data-mediarow-virtual') !== 'true') {
+                        removeExistingInjectedButtons(scroller);
+                    }
+                }
                 return false;
             }
             if ((Date.now() - pendingMenuContext.capturedAt) > MENU_CONTEXT_TTL_MS) {
@@ -2119,6 +2920,13 @@
             var ctx = pendingMenuContext;
             if (!ctx.sectionKind) {
                 // User opened a menu on a normal library card; clear any stale button from a reused sheet.
+                removeExistingInjectedButtons(scroller);
+                pendingMenuContext = null;
+                return false;
+            }
+
+            // Let Jellyfin Enhanced own native home removal when it is enabled (keep Mediarow's own virtual row).
+            if (!ctx.isMediarowVirtualRow && isJellyfinEnhancedHandlingHomeRemoval(scroller)) {
                 removeExistingInjectedButtons(scroller);
                 pendingMenuContext = null;
                 return false;
@@ -2158,11 +2966,15 @@
             var dataId = isNextUp ? 'mediarow-remove-next-up' : 'mediarow-remove-continue-watching';
 
             var menuItem = createActionSheetRemoveItem(label, actionAttr, dataId, ctx.itemId, ctx.sectionKind, sampleItem, function () {
+                // Let jellyfin-web's native click handler close the sheet first; fall back only if still open.
                 setTimeout(function () {
                     closeActionSheetIfOpen(sheet);
-                }, 50);
+                }, 80);
                 hideFromHomeSurface(apiClient, { Id: ctx.itemId, Name: displayName }, ctx.card, ctx.sectionKind);
             });
+            if (ctx.isMediarowVirtualRow) {
+                menuItem.setAttribute('data-mediarow-virtual', 'true');
+            }
 
             var deleteItem = scroller.querySelector('.actionSheetMenuItem[data-id="delete"], [role="menuitem"][data-id="delete"]');
             if (deleteItem && deleteItem.parentNode) {
@@ -2237,10 +3049,11 @@
 
         if (window && window.MutationObserver && (document.documentElement || document.body)) {
             var sheetObserver = new window.MutationObserver(function () {
-                if (!pendingMenuContext && !hasInjectedMenuItem) {
+                if (!pendingMenuContext && !hasInjectedMenuItem &&
+                    !(document.querySelector && document.querySelector('.chkItemSelect'))) {
                     return;
                 }
-                enhanceOpenActionSheets();
+                scheduleRafEnhance();
             });
             sheetObserver.observe(document.documentElement || document.body, {
                 childList: true,
@@ -2249,6 +3062,8 @@
                 attributeFilter: ['class']
             });
         }
+
+        primeHomeSectionPrefs();
 
         return {
             enhanceOpenActionSheets: enhanceOpenActionSheets

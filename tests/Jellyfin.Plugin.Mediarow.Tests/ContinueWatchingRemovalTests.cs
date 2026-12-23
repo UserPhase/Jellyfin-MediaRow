@@ -470,10 +470,22 @@ public sealed class ContinueWatchingRemovalTests
         });
         Assert.Single(Assert.IsType<QueryResult<BaseItemDto>>(Assert.IsType<OkObjectResult>(execSeriesNextUp!.Result).Value).Items);
 
-        // 4. PlaybackStartEventArgs consumer automatically un-hides both on replay from any client.
+        // 4. PlaybackStartEventArgs consumer automatically un-hides both on replay from any client,
+        // including clearing a hidden sibling episode (e.g. S1E2) when playing another episode (S1E1) of the same series.
+        var earlierEpisode = new VisibleEpisode
+        {
+            Id = Guid.NewGuid(),
+            Name = "Dutton Ranch S1E1",
+            SeriesId = nextUpSeriesId,
+            SeriesName = "Dutton Ranch",
+            ParentIndexNumber = 1,
+            IndexNumber = 1,
+            RunTimeTicks = 30_000_000
+        };
+        f.LibraryItems[earlierEpisode.Id] = earlierEpisode;
         var consumer = new HomeRowPlaybackStartConsumer(store, tracker, f.Library, NullLogger<HomeRowPlaybackStartConsumer>.Instance);
         await consumer.OnEvent(new PlaybackStartEventArgs { Item = cwEpisode, Users = [f.UserA] });
-        await consumer.OnEvent(new PlaybackStartEventArgs { Item = nextUpEpisode, Users = [f.UserA] });
+        await consumer.OnEvent(new PlaybackStartEventArgs { Item = earlierEpisode, Users = [f.UserA] });
         Assert.Empty(store.Get(f.UserA.Id).HiddenContinueWatchingIds);
         Assert.Empty(store.Get(f.UserA.Id).HiddenNextUpIds);
     }
@@ -672,6 +684,36 @@ public sealed class ContinueWatchingRemovalTests
         {
             public IReadOnlySet<Guid> GetWatchedItemIds(Guid userId, IReadOnlyList<BaseItemDto> items) => new HashSet<Guid>();
         }
+    }
+
+    [Fact]
+    public void HomeRowOrphanPruneService_RemovesDeletedIdsAcrossAllUsersWithoutTouchingSurvivingEntries()
+    {
+        using var env = new Fixture();
+        var store = new UserPreferenceStore(env.Root, NullLogger<UserPreferenceStore>.Instance);
+        var aliceId = Guid.NewGuid();
+        var bobId = Guid.NewGuid();
+        var deletedEp = Guid.NewGuid();
+        var deletedSeries = Guid.NewGuid();
+        var keptEp = Guid.NewGuid();
+
+        store.HideContinueWatching(aliceId, [deletedEp, keptEp]);
+        store.HideNextUp(aliceId, [deletedSeries, keptEp]);
+        store.HideContinueWatching(bobId, [deletedEp]);
+        store.HideNextUp(bobId, [deletedSeries]);
+
+        var pruneService = new HomeRowOrphanPruneService(env.Library, store, NullLogger<HomeRowOrphanPruneService>.Instance);
+        pruneService.EnqueueRemoved(deletedEp);
+        pruneService.EnqueueRemoved(deletedSeries);
+        pruneService.RunPass();
+
+        var alicePrefs = store.Get(aliceId);
+        Assert.Equal([keptEp], alicePrefs.HiddenContinueWatchingIds);
+        Assert.Equal([keptEp], alicePrefs.HiddenNextUpIds);
+
+        var bobPrefs = store.Get(bobId);
+        Assert.Empty(bobPrefs.HiddenContinueWatchingIds);
+        Assert.Empty(bobPrefs.HiddenNextUpIds);
     }
 
     public class Proxy<T> : DispatchProxy where T : class

@@ -41,6 +41,18 @@ public sealed class HomeRowPlaybackStartConsumer(
             if (item is Episode episode && episode.SeriesId != Guid.Empty)
             {
                 unhideIds.Add(episode.SeriesId);
+                var hiddenNextUp = preferenceStore.Get(userId).HiddenNextUpIds;
+                if (hiddenNextUp != null && hiddenNextUp.Count > 0)
+                {
+                    foreach (Guid hiddenId in hiddenNextUp)
+                    {
+                        if (libraryManager.GetItemById(hiddenId) is Episode hiddenEpisode &&
+                            hiddenEpisode.SeriesId == episode.SeriesId)
+                        {
+                            unhideIds.Add(hiddenId);
+                        }
+                    }
+                }
             }
 
             preferenceStore.UnhideContinueWatching(userId, unhideIds);

@@ -52,8 +52,8 @@ public sealed class HomeRowVisibilityFilter(
         }
 
         UserHomePreferences prefs = preferenceStore.Get(access.Context!.UserId);
-        bool hasCw = prefs.HiddenContinueWatchingIds.Count > 0;
-        bool hasNextUp = prefs.HiddenNextUpIds.Count > 0;
+        bool hasCw = prefs.HiddenContinueWatchingIds is { Count: > 0 };
+        bool hasNextUp = prefs.HiddenNextUpIds is { Count: > 0 };
         bool shouldFilter = surface switch
         {
             HomeSurface.ContinueWatching => hasCw,

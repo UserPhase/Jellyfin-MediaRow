@@ -38,3 +38,55 @@ test('Jellyfin\'s own end-of-episode prompt keeps its countdown and never starts
 test('a missing countdown (autoplay turned off) does nothing', () => {
     assert.equal(context.nextEpisodeCountdown({}, NaN, 0, false), null);
 });
+
+const skipContext = vm.createContext({});
+vm.runInContext(source.slice(source.indexOf('    function findActiveSkipSegment('),
+    source.indexOf('    // Netflix keeps Skip Intro')), skipContext);
+
+test('findActiveSkipSegment keeps Skip Intro and Skip Recap active for the entire segment duration like Netflix', () => {
+    const TICKS = 10000000;
+    const segments = [
+        { Type: 'Recap', StartTicks: 0, EndTicks: 25 * TICKS },
+        { Type: 'Intro', StartTicks: 30 * TICKS, EndTicks: 115 * TICKS },
+        { Type: 'Outro', StartTicks: 1300 * TICKS, EndTicks: 1400 * TICKS }
+    ];
+    const dismissed = {};
+
+    // Active throughout entire Recap and Intro (not hidden after 5-8 seconds).
+    assert.equal(skipContext.findActiveSkipSegment(segments, 10 * TICKS, dismissed).label, 'Skip Recap');
+    assert.equal(skipContext.findActiveSkipSegment(segments, 26 * TICKS, dismissed), null);
+
+    const atStart = skipContext.findActiveSkipSegment(segments, 31 * TICKS, dismissed);
+    assert.equal(atStart.label, 'Skip Intro');
+    assert.equal(atStart.endTicks, 115 * TICKS);
+    // Still active 60 seconds into an 85-second intro.
+    assert.equal(skipContext.findActiveSkipSegment(segments, 90 * TICKS, dismissed).label, 'Skip Intro');
+    // Gone once intro finishes; Outro is handled by Up Next prompt, not Skip Intro.
+    assert.equal(skipContext.findActiveSkipSegment(segments, 115 * TICKS, dismissed), null);
+    assert.equal(skipContext.findActiveSkipSegment(segments, 1320 * TICKS, dismissed), null);
+
+    // Dismissing after clicking Skip hides it until user rewinds well before the intro.
+    dismissed[atStart.key] = true;
+    assert.equal(skipContext.findActiveSkipSegment(segments, 50 * TICKS, dismissed), null);
+    // Rewinding before intro start clears dismissal so re-entering shows Skip Intro again.
+    assert.equal(skipContext.findActiveSkipSegment(segments, 10 * TICKS, dismissed).label, 'Skip Recap');
+    assert.equal(skipContext.findActiveSkipSegment(segments, 35 * TICKS, dismissed).label, 'Skip Intro');
+});
+
+test('findActiveSkipSegment shows Skip Preview and marks the tail when hiding before the end', () => {
+    const TICKS = 10000000;
+    const segments = [
+        { Type: 'Intro', StartTicks: 30 * TICKS, EndTicks: 115 * TICKS },
+        { Type: 'Preview', StartTicks: 1380 * TICKS, EndTicks: 1440 * TICKS }
+    ];
+
+    assert.equal(skipContext.findActiveSkipSegment(segments, 1400 * TICKS, {}).label, 'Skip Preview');
+    // No hide setting: never in the tail.
+    assert.equal(skipContext.findActiveSkipSegment(segments, 114 * TICKS, {}).inTail, false);
+    // Hide 3 s before the end.
+    assert.equal(skipContext.findActiveSkipSegment(segments, 100 * TICKS, {}, 3 * TICKS).inTail, false);
+    assert.equal(skipContext.findActiveSkipSegment(segments, 113 * TICKS, {}, 3 * TICKS).inTail, true);
+    // Always visible for at least 5 s, even with a large hide value.
+    assert.equal(skipContext.findActiveSkipSegment(segments, 33 * TICKS, {}, 600 * TICKS).inTail, false);
+    assert.equal(skipContext.findActiveSkipSegment(segments, 36 * TICKS, {}, 600 * TICKS).inTail, true);
+});

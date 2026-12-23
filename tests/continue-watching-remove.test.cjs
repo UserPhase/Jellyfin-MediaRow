@@ -194,6 +194,7 @@ function createFakeDom() {
             if (s === '.actionSheetScroller') return this.classList.contains('actionSheetScroller');
             if (s === '.actionSheetContent') return this.classList.contains('actionSheetContent');
             if (s === '.actionSheetTitle') return this.classList.contains('actionSheetTitle');
+            if (s === '.actionSheetItemText') return this.classList.contains('actionSheetItemText');
             if (s === '.actionSheetMenuItem') return this.classList.contains('actionSheetMenuItem');
             if (s === '[role="menuitem"]') return this.getAttribute('role') === 'menuitem';
             if (s === '.actionSheetMenuItem[data-id="delete"]') return this.classList.contains('actionSheetMenuItem') && this.getAttribute('data-id') === 'delete';
@@ -202,8 +203,21 @@ function createFakeDom() {
             if (s === '[data-id="resume"]') return this.getAttribute('data-id') === 'resume';
             if (s === '[data-id="play"]') return this.getAttribute('data-id') === 'play';
             if (s === '[data-id="delete"]') return this.getAttribute('data-id') === 'delete';
+            if (s === '[data-id="selectall"]') return this.getAttribute('data-id') === 'selectall';
+            if (s === '[data-id="refresh"]') return this.getAttribute('data-id') === 'refresh';
+            if (s === '[data-id="markunplayed"]') return this.getAttribute('data-id') === 'markunplayed';
+            if (s === '[data-id="markplayed"]') return this.getAttribute('data-id') === 'markplayed';
+            if (s === '[data-id="remove-continue-watching"]') return this.getAttribute('data-id') === 'remove-continue-watching';
+            if (s === '[data-id="je-multiselect-remove"]') return this.getAttribute('data-id') === 'je-multiselect-remove';
             if (s === '[data-mediarow-action="remove-continue-watching"]') return this.getAttribute('data-mediarow-action') === 'remove-continue-watching';
             if (s === '[data-mediarow-action="remove-next-up"]') return this.getAttribute('data-mediarow-action') === 'remove-next-up';
+            if (s === '[data-mediarow-action="multiselect-remove"]') return this.getAttribute('data-mediarow-action') === 'multiselect-remove';
+            if (s === '.chkItemSelect') return this.classList.contains('chkItemSelect');
+            if (s === '.btnCloseSelectionPanel') return this.classList.contains('btnCloseSelectionPanel');
+            if (s === '.mediarowMultiRemoveConfirm') return this.classList.contains('mediarowMultiRemoveConfirm');
+            if (s === '.mediarowMultiRemoveCancel') return this.classList.contains('mediarowMultiRemoveCancel');
+            if (s === '.mediarowMultiRemoveOk') return this.classList.contains('mediarowMultiRemoveOk');
+            if (s === '.section10') return this.classList.contains('section10');
             if (s === '.sectionTitle') return this.classList.contains('sectionTitle');
             if (s === 'h2') return this.tagName === 'H2';
             if (s === '.headerText') return this.classList.contains('headerText');
@@ -254,6 +268,10 @@ function createFakeDom() {
         body: null,
         createElement: tag => new FakeElement(tag),
         addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); },
+        removeEventListener: (type, fn) => {
+            if (!docListeners[type]) return;
+            docListeners[type] = docListeners[type].filter(cb => cb !== fn);
+        },
         emit: (type, event) => { for (const fn of (docListeners[type] || [])) fn(event); },
         querySelectorAll: selector => doc.body.querySelectorAll(selector),
         querySelector: selector => doc.body.querySelector(selector)
@@ -264,13 +282,18 @@ function createFakeDom() {
     return { doc, FakeElement };
 }
 
-function createActionSheetHarness(deleteOutcome = 'ok') {
+function createActionSheetHarness(deleteOutcome = 'ok', options = {}) {
     const { doc, FakeElement } = createFakeDom();
     const observerCallbacks = [];
     const calls = [];
     const toasts = [];
     let homeRefreshes = 0;
-    const api = { getUrl: url => '/' + url, getCurrentUserId: () => 'user-a' };
+    let rafCount = 0;
+    const api = {
+        getUrl: url => '/' + url,
+        getCurrentUserId: () => 'user-a',
+        ...(options.displayPrefs ? { getDisplayPreferences: () => Promise.resolve({ CustomPrefs: options.displayPrefs }) } : {})
+    };
 
     class FakeMutationObserver {
         constructor(cb) { this.cb = cb; observerCallbacks.push(cb); }
@@ -278,13 +301,20 @@ function createActionSheetHarness(deleteOutcome = 'ok') {
         disconnect() {}
     }
 
+    const fakeWindow = {
+        MutationObserver: FakeMutationObserver,
+        ApiClient: api,
+        requestAnimationFrame: fn => { rafCount++; fn(); },
+        ...(options.jellyfinEnhanced ? { JellyfinEnhanced: options.jellyfinEnhanced } : {})
+    };
+
     const context = vm.createContext({
         Promise,
         Date,
         setTimeout: fn => fn(),
         console: { warn() {}, debug() {} },
         document: doc,
-        window: { MutationObserver: FakeMutationObserver, ApiClient: api },
+        window: fakeWindow,
         getApiClient: () => api,
         getUserId: () => 'user-a',
         removeFromContinueWatchingRow: () => {},
@@ -357,8 +387,9 @@ function createActionSheetHarness(deleteOutcome = 'ok') {
     }
 
     return {
-        doc, context, watcher, calls, toasts,
+        doc, FakeElement, fakeWindow, context, watcher, calls, toasts,
         homeRefreshes: () => homeRefreshes,
+        rafCount: () => rafCount,
         buildStockSection, openStockActionSheet,
         triggerObserver: () => { for (const cb of observerCallbacks) cb(); }
     };
@@ -509,4 +540,178 @@ test('actionSheet right-click waits for server confirmation and never fakes Remo
     assert.equal(nextUp.section.classList.contains('hide'), false);
     assert.equal(h.toasts.some(t => /^Removed /.test(t)), false);
     assert.ok(h.toasts.some(t => /Could not remove Lost from Next Up/.test(t)));
+});
+
+test('classifyCardSection reads homesection{N} display prefs and classifies localized TV Next Up accurately', async () => {
+    const h = createActionSheetHarness('ok', {
+        displayPrefs: {
+            homesection0: 'smalllibrarytiles',
+            homesection1: 'nextup',
+            homesection2: 'resume',
+            homesection3: 'latestmedia'
+        }
+    });
+    // Allow fire-and-forget primeHomeSectionPrefs promise to resolve.
+    await new Promise(resolve => setImmediate(resolve));
+
+    const homeContainer = new h.FakeElement('div', 'homeSectionsContainer');
+    h.doc.body.appendChild(homeContainer);
+
+    const makeSlot = (slotClass, heading, cardId, posTicks, monitor) => {
+        const sec = new h.FakeElement('div', 'verticalSection ' + slotClass);
+        sec.appendChild(new h.FakeElement('h2', 'sectionTitle', {}, heading));
+        const items = new h.FakeElement('div', 'itemsContainer', monitor ? { 'data-monitor': monitor } : {});
+        const attrs = { 'data-id': cardId };
+        if (posTicks) attrs['data-positionticks'] = String(posTicks);
+        const card = new h.FakeElement('div', 'card', attrs);
+        if (posTicks) card.appendChild(new h.FakeElement('div', 'itemProgressBar'));
+        items.appendChild(card);
+        sec.appendChild(items);
+        homeContainer.appendChild(sec);
+        return card;
+    };
+
+    // Localized German TV layout (bare <h2>, no href links): homesection{N} is authoritative.
+    const nextUpCard = makeSlot('section1', 'Als Nächstes', 'ep-tv-1', 0, 'videoplayback,markplayed');
+    const resumeCard = makeSlot('section2', 'Weiterschauen', 'ep-tv-2', 120000, 'videoplayback,markplayed');
+    const latestCard = makeSlot('section3', 'Neueste', 'mv-tv-3', 120000, 'videoplayback,markplayed');
+
+    assert.equal(h.context.classifyCardSection(nextUpCard), 'nextUp');
+    assert.equal(h.context.classifyCardSection(resumeCard), 'continueWatching');
+    // Authoritative 'other' from homesection3 prevents false positive even with playback monitor.
+    assert.equal(h.context.classifyCardSection(latestCard), null);
+
+    // Without display preferences (fallback mode), a zero-progress TV Next Up card without a link still classifies as nextUp.
+    const fallbackHarness = createActionSheetHarness('ok');
+    const tvNextUp = fallbackHarness.buildStockSection({ title: 'Als Nächstes', monitor: 'videoplayback,markplayed', cardId: 'ep-tv-4', cardTitle: 'Dark' });
+    assert.equal(fallbackHarness.context.classifyCardSection(tvNextUp.card), 'nextUp');
+});
+
+test('Mediarow defers native Remove menu items to Jellyfin Enhanced when enabled, while keeping its own virtual CW row', () => {
+    const h = createActionSheetHarness('ok', {
+        jellyfinEnhanced: { currentSettings: { removeContinueWatchingEnabled: true } }
+    });
+    const nativeCw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-je-1', cardTitle: 'Dark', posTicks: 300000 });
+
+    h.doc.emit('click', { target: nativeCw.menuBtn });
+    const nativeMenu = h.openStockActionSheet('Dark - S1:E1');
+    assert.equal(nativeMenu.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]'), null);
+    assert.ok(h.rafCount() >= 1);
+    // Close first sheet before opening a new one on Mediarow's virtual row.
+    nativeMenu.dialogContainer.parentNode.removeChild(nativeMenu.dialogContainer);
+
+    // Mediarow's own virtual Mediarow_ContinueWatching row is still handled by Mediarow.
+    const virtualRow = new h.FakeElement('div', 'mediarowHomeRow', { 'data-mediarow-section': 'Mediarow_ContinueWatching' });
+    const virtualCard = new h.FakeElement('div', 'card mediarowHomeCard', { 'data-id': 'virt-1' });
+    const virtualMenuBtn = new h.FakeElement('button', 'btnCardMenu', { 'data-action': 'menu' });
+    virtualCard.appendChild(virtualMenuBtn);
+    virtualRow.appendChild(virtualCard);
+    h.doc.body.appendChild(virtualRow);
+
+    h.doc.emit('click', { target: virtualMenuBtn });
+    const virtualMenu = h.openStockActionSheet('Virtual Show');
+    const injected = virtualMenu.scroller.querySelector('[data-mediarow-action="remove-continue-watching"]');
+    assert.ok(injected);
+    assert.equal(injected.getAttribute('data-mediarow-virtual'), 'true');
+});
+
+test('multi-select actionSheet injects Remove for selected CW/Next Up cards with bulk confirm dialog', async () => {
+    const h = createActionSheetHarness('ok');
+    const cw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-m1', cardTitle: 'Severance', posTicks: 400000 });
+    const nextUp = h.buildStockSection({ title: 'Next Up >', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-m2', cardTitle: 'Silo' });
+
+    const cwChk = new h.FakeElement('input', 'chkItemSelect');
+    cwChk.checked = true;
+    cw.card.appendChild(cwChk);
+    const nextUpChk = new h.FakeElement('input', 'chkItemSelect');
+    nextUpChk.checked = true;
+    nextUp.card.appendChild(nextUpChk);
+
+    let exitedSelection = false;
+    const closeSelectionBtn = new h.FakeElement('button', 'btnCloseSelectionPanel');
+    closeSelectionBtn.addEventListener('click', () => { exitedSelection = true; });
+    h.doc.body.appendChild(closeSelectionBtn);
+
+    // Build Jellyfin's multi-select action sheet (contains data-id="selectall").
+    const dlg = new h.FakeElement('div', 'dialogContainer');
+    const sheet = new h.FakeElement('div', 'dialog actionSheet opened');
+    const scroller = new h.FakeElement('div', 'actionSheetScroller');
+    scroller.appendChild(new h.FakeElement('button', 'listItem listItem-button actionSheetMenuItem emby-button', { 'data-id': 'selectall' }, 'Select All'));
+    scroller.appendChild(new h.FakeElement('button', 'listItem listItem-button actionSheetMenuItem emby-button', { 'data-id': 'markplayed' }, 'Mark played'));
+    sheet.appendChild(scroller);
+    dlg.appendChild(sheet);
+    h.doc.body.appendChild(dlg);
+
+    h.triggerObserver();
+    const multiBtn = scroller.querySelector('[data-mediarow-action="multiselect-remove"]');
+    assert.ok(multiBtn);
+    assert.equal(multiBtn.children[1].children[0].textContent, 'Remove from Home');
+
+    // Clicking opens confirmation modal; Cancel leaves cards and calls untouched.
+    multiBtn.click();
+    const confirmOverlay = h.doc.querySelector('.mediarowMultiRemoveConfirm');
+    assert.ok(confirmOverlay);
+    confirmOverlay.querySelector('.mediarowMultiRemoveCancel').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.calls.length, 0);
+    assert.equal(exitedSelection, false);
+
+    // Re-open and confirm removal of both items.
+    multiBtn.click();
+    const confirmOverlay2 = h.doc.querySelector('.mediarowMultiRemoveConfirm');
+    confirmOverlay2.querySelector('.mediarowMultiRemoveOk').click();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.deepEqual(h.calls, [
+        'POST /Mediarow/Home/ContinueWatching/Hide/ep-m1?userId=user-a',
+        'POST /Mediarow/Home/NextUp/Hide/ep-m2?userId=user-a'
+    ]);
+    assert.equal(cw.card.style.display, 'none');
+    assert.equal(nextUp.card.style.display, 'none');
+    assert.equal(exitedSelection, true);
+    assert.ok(h.toasts.some(t => /Removed 2 items/.test(t)));
+
+    // Reused multi-select sheet refreshes its label when selection changes (Next Up only).
+    cwChk.checked = false;
+    nextUpChk.checked = true;
+    h.doc.body.appendChild(dlg);
+    h.triggerObserver();
+    assert.equal(multiBtn.querySelector('.actionSheetItemText').textContent, 'Remove from Next Up');
+});
+
+test('performMultiRemove toasts the succeeding item name on partial failure', async () => {
+    const h = createActionSheetHarness('ok');
+    const cw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-p1', cardTitle: 'Failed Show', posTicks: 400000 });
+    const nextUp = h.buildStockSection({ title: 'Next Up >', monitor: 'videoplayback,markplayed', linkHref: '#/list?type=nextup', cardId: 'ep-p2', cardTitle: 'Succeeded Show' });
+
+    const calls = [];
+    const toasts = [];
+    const partialCtx = vm.createContext({
+        Promise,
+        console: { warn() {} },
+        document: h.doc,
+        getUserId: () => 'user-a',
+        escapeAttrSelector: v => String(v),
+        removeFromContinueWatchingRow: () => {},
+        showToast: msg => toasts.push(msg),
+        sendJson: (_api, _method, url) => {
+            calls.push(url);
+            return url.includes('ep-p1') ? Promise.reject(new Error('500')) : Promise.resolve(null);
+        }
+    });
+    const fnCode =
+        source.slice(source.indexOf('    function isAttached('), source.indexOf('    function getApiClient(')) +
+        source.slice(source.indexOf('    function normalizeMenuText('), source.indexOf('    function fitActionSheetWidth('));
+    vm.runInContext(fnCode, partialCtx);
+
+    const api = { getUrl: url => '/' + url, getCurrentUserId: () => 'user-a' };
+    const count = await partialCtx.performMultiRemove(api, [
+        { itemId: 'ep-p1', name: 'Failed Show', card: cw.card, sectionKind: 'continueWatching' },
+        { itemId: 'ep-p2', name: 'Succeeded Show', card: nextUp.card, sectionKind: 'nextUp' }
+    ]);
+
+    assert.equal(count, 1);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(toasts, ['Removed Succeeded Show from Next Up.']);
 });

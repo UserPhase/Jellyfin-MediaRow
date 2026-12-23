@@ -263,6 +263,24 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool NetflixStylePlayerButtons { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets how many seconds before the end of an intro/recap/preview the Skip button hides in Jellyfin Web
+    /// (0 keeps it visible for the whole segment). The button always shows for at least 5 seconds.
+    /// </summary>
+    public int SkipButtonHideBeforeEndSeconds { get; set; } = 0;
+
+    /// <summary>Gets or sets whether Jellyfin Web skips intros automatically (server-wide default).</summary>
+    public bool AutoSkipIntro { get; set; } = false;
+
+    /// <summary>Gets or sets whether Jellyfin Web skips recaps automatically (server-wide default).</summary>
+    public bool AutoSkipRecap { get; set; } = false;
+
+    /// <summary>
+    /// Gets or sets whether Mediarow leaves the Skip button alone when Intro Skipper manages it (its File
+    /// Transformation skip-button patch or its skip-button CSS with --skip-hide-duration).
+    /// </summary>
+    public bool DeferSkipButtonToIntroSkipper { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the URL template for movie streams in Direct mode.
     /// Placeholders: {id} (preferred ID), {imdb}, {tmdb}, {title}
     /// </summary>

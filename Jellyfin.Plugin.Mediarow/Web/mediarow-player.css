@@ -3,11 +3,38 @@
     --mediarow-player-skin: 1;
 }
 
-.skip-button-container {
+html:not(.mediarowSkipDeferred) .skip-button-container {
     bottom: 7.5rem;
 }
 
-.skip-button {
+.skip-button-container[data-mediarow-keep-visible="true"],
+.skip-button[data-mediarow-keep-visible="true"] {
+    display: inline-flex !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
+}
+
+/* Hidden near the end of the segment (SkipButtonHideBeforeEndSeconds). */
+.skip-button[data-mediarow-skip-tail="true"],
+.skip-button-container[data-mediarow-skip-tail="true"] {
+    display: none !important;
+}
+
+.mediarowSkipButtonContainer {
+    position: fixed;
+    right: 0;
+    bottom: 7.5rem;
+    z-index: 1001;
+    pointer-events: none;
+}
+
+.mediarowSkipButtonContainer .skip-button {
+    pointer-events: auto;
+    cursor: pointer;
+}
+
+html:not(.mediarowSkipDeferred) .skip-button {
     margin-right: 4.5vw;
     padding: 0.75em 1.7em;
     gap: 0.5em;
@@ -24,13 +51,13 @@
     transition: opacity 200ms ease-out, background-color 150ms ease, color 150ms ease, transform 150ms ease;
 }
 
-.skip-button .material-icons {
+html:not(.mediarowSkipDeferred) .skip-button .material-icons {
     display: none;
 }
 
-.skip-button:hover,
-.skip-button:focus,
-.skip-button.show-focus:focus {
+html:not(.mediarowSkipDeferred) .skip-button:hover,
+html:not(.mediarowSkipDeferred) .skip-button:focus,
+html:not(.mediarowSkipDeferred) .skip-button.show-focus:focus {
     background: #fff;
     color: #141414;
     border-color: #fff;

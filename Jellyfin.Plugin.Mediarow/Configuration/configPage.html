@@ -1000,7 +1000,7 @@
                     <a href="https://theintrodb.org" target="_blank" rel="noopener noreferrer">TheIntroDB</a>,
                     and
                     <a href="https://introdb.app" target="_blank" rel="noopener noreferrer">IntroDB</a>.
-                    Applies to episodes without local markers of their own, so markers from a plugin such as Intro Skipper always take priority. Times are community-submitted and can be a few seconds off for a different release.
+                    Applies to episodes and movies without markers of their own, so markers from a plugin such as Intro Skipper always take priority. Found markers are stored in Jellyfin's media segment database (as the "Mediarow" segment provider), so they survive restarts and newly added items are looked up within about a minute. Times are community-submitted and can be a few seconds off for a different release.
                   </div>
                 </div>
                 <div class="checkboxContainer checkboxContainer-withDescription">
@@ -1008,6 +1008,21 @@
                   <div class="fieldDescription">
                     Restyles the skip button and the up-next card. When the credits start, the next episode plays after a 10-second countdown (the "Start Now" button fills up), like Netflix, instead of after the credits. Requires "Play next episode automatically" in the user's playback settings. Each user can choose to skip automatically under Settings &rarr; Playback &rarr; Media segments. Reload the web page after changing this.
                   </div>
+                </div>
+                <div class="inputContainer">
+                  <label class="inputLabel inputLabelUnfocused" for="txtSkipButtonHideBeforeEndSeconds">Hide the Skip button this many seconds before the intro ends (0 = keep it for the whole intro):</label>
+                  <input type="number" id="txtSkipButtonHideBeforeEndSeconds" class="emby-input" min="0" max="120" />
+                  <div class="fieldDescription">Jellyfin Web only. Netflix hides it shortly before the intro finishes; the button always shows for at least 5 seconds.</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                  <label> <input is="emby-checkbox" type="checkbox" id="chkAutoSkipIntro" /> <span>Skip intros automatically in Jellyfin Web</span> </label>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                  <label> <input is="emby-checkbox" type="checkbox" id="chkAutoSkipRecap" /> <span>Skip recaps automatically in Jellyfin Web</span> </label>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                  <label> <input is="emby-checkbox" type="checkbox" id="chkDeferSkipButtonToIntroSkipper" /> <span>Let Intro Skipper control the Skip button when it is set up to</span> </label>
+                  <div class="fieldDescription">When Intro Skipper's skip-button patch (File Transformation) or its skip-button CSS is active, Mediarow stops changing the button's timing and style so the two plugins never fight over it.</div>
                 </div>
               </div>
             </section>
@@ -1182,6 +1197,10 @@
         const diagnosticsResults = document.querySelector('#diagnosticsResults');
         const chkEnableOnlineSkipSegments = document.querySelector('#chkEnableOnlineSkipSegments');
         const chkNetflixStylePlayerButtons = document.querySelector('#chkNetflixStylePlayerButtons');
+        const txtSkipButtonHideBeforeEndSeconds = document.querySelector('#txtSkipButtonHideBeforeEndSeconds');
+        const chkAutoSkipIntro = document.querySelector('#chkAutoSkipIntro');
+        const chkAutoSkipRecap = document.querySelector('#chkAutoSkipRecap');
+        const chkDeferSkipButtonToIntroSkipper = document.querySelector('#chkDeferSkipButtonToIntroSkipper');
         const aiostreamsSettings = document.querySelector('#aiostreamsSettings');
 
         // Cache DOM elements - subtitle settings
@@ -1826,6 +1845,10 @@
             chkEnableStreamRecovery.checked = config.EnableStreamRecovery ?? true;
             chkEnableOnlineSkipSegments.checked = config.EnableOnlineSkipSegments ?? false;
             chkNetflixStylePlayerButtons.checked = config.NetflixStylePlayerButtons ?? true;
+            txtSkipButtonHideBeforeEndSeconds.value = config.SkipButtonHideBeforeEndSeconds ?? 0;
+            chkAutoSkipIntro.checked = config.AutoSkipIntro ?? false;
+            chkAutoSkipRecap.checked = config.AutoSkipRecap ?? false;
+            chkDeferSkipButtonToIntroSkipper.checked = config.DeferSkipButtonToIntroSkipper ?? true;
 
             // Subtitle settings
             chkEnableSubtitles.checked = config.EnableSubtitles ?? false;
@@ -1951,6 +1974,10 @@
             config.EnableStreamRecovery = chkEnableStreamRecovery.checked;
             config.EnableOnlineSkipSegments = chkEnableOnlineSkipSegments.checked;
             config.NetflixStylePlayerButtons = chkNetflixStylePlayerButtons.checked;
+            config.SkipButtonHideBeforeEndSeconds = Math.min(120, Math.max(0, parseInt(txtSkipButtonHideBeforeEndSeconds.value, 10) || 0));
+            config.AutoSkipIntro = chkAutoSkipIntro.checked;
+            config.AutoSkipRecap = chkAutoSkipRecap.checked;
+            config.DeferSkipButtonToIntroSkipper = chkDeferSkipButtonToIntroSkipper.checked;
 
             // Subtitle settings
             config.EnableSubtitles = chkEnableSubtitles.checked;

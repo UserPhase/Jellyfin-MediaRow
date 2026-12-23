@@ -66,6 +66,8 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<HomeSectionManager>();
         services.AddSingleton<HomeSectionBootstrapper>();
         services.AddSingleton<UserPreferenceStore>();
+        services.AddSingleton<HomeRowOrphanPruneService>();
+        services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<HomeRowOrphanPruneService>());
         services.AddSingleton<IWatchedTitleLookup, LibraryWatchedTitleLookup>();
         services.AddSingleton<UserPreferenceFilter>();
         services.AddSingleton<MediarowWebIntegrationStartupFilter>();
@@ -89,6 +91,11 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<AioStreamsPlaybackFilter>();
         services.AddSingleton<LanguagePreferenceFilter>();
         services.AddSingleton<SkipSegmentService>();
+        services.AddSingleton<MediarowSegmentStore>();
+        // Native media segment provider: Jellyfin stores its markers in the MediaSegments table under Mediarow's id.
+        services.AddSingleton<MediaBrowser.Controller.MediaSegments.IMediaSegmentProvider, MediarowSegmentProvider>();
+        services.AddSingleton<SkipSegmentAutoSyncService>();
+        services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<SkipSegmentAutoSyncService>());
         services.AddSingleton<SkipSegmentFilter>();
         services.AddScoped<MediaBrowser.Controller.Events.IEventConsumer<PlaybackStartEventArgs>, LanguagePlaybackStartConsumer>();
         services.AddScoped<MediaBrowser.Controller.Events.IEventConsumer<PlaybackStartEventArgs>, HomeRowPlaybackStartConsumer>();
@@ -133,5 +140,6 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<IScheduledTask, ApiHealthCheckTask>();
         services.AddSingleton<IScheduledTask, HomeSectionStartupTask>();
         services.AddSingleton<IScheduledTask, ScheduledEpisodeUpdateTask>();
+        services.AddSingleton<IScheduledTask, SyncSkipSegmentsTask>();
     }
 }

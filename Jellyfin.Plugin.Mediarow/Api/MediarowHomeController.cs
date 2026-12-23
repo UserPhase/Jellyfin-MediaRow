@@ -139,6 +139,42 @@ public sealed class MediarowHomeController : ControllerBase
         };
     }
 
+    [HttpGet("PlayerSettings")]
+    public ActionResult<PlayerSettingsResult> GetPlayerSettings()
+    {
+        PluginConfiguration config = MediarowPlugin.Instance?.Configuration ?? new PluginConfiguration();
+        var introSkipper = IntroSkipperInterop.Detect();
+        if (Response != null)
+        {
+            Response.Headers.CacheControl = "no-store";
+        }
+
+        return new PlayerSettingsResult
+        {
+            SkipButtonHideBeforeEndSeconds = Math.Clamp(config.SkipButtonHideBeforeEndSeconds, 0, 120),
+            AutoSkipIntro = config.AutoSkipIntro,
+            AutoSkipRecap = config.AutoSkipRecap,
+            DeferSkipButtonToIntroSkipper = config.DeferSkipButtonToIntroSkipper,
+            IntroSkipperInstalled = introSkipper.Installed,
+            IntroSkipperManagesSkipButton = introSkipper.ManagesSkipButton
+        };
+    }
+
+    public sealed class PlayerSettingsResult
+    {
+        public int SkipButtonHideBeforeEndSeconds { get; init; }
+
+        public bool AutoSkipIntro { get; init; }
+
+        public bool AutoSkipRecap { get; init; }
+
+        public bool DeferSkipButtonToIntroSkipper { get; init; } = true;
+
+        public bool IntroSkipperInstalled { get; init; }
+
+        public bool IntroSkipperManagesSkipButton { get; init; }
+    }
+
     [HttpGet("Section/{id}")]
     public async Task<ActionResult<QueryResult<BaseItemDto>>> GetSection(
         [FromRoute] string id,

@@ -21,7 +21,7 @@ public sealed class MediarowWebIntegrationStartupFilter : IStartupFilter
         var assembly = typeof(MediarowWebIntegrationStartupFilter).Assembly;
         var version = assembly.GetName().Version?.ToString() ?? "1";
         using var sha = SHA256.Create();
-        foreach (string resource in new[] { "Jellyfin.Plugin.Mediarow.Web.mediarow-home.js", "Jellyfin.Plugin.Mediarow.Web.mediarow-home.css" })
+        foreach (string resource in new[] { "Jellyfin.Plugin.Mediarow.Web.mediarow-home.js", "Jellyfin.Plugin.Mediarow.Web.mediarow-home.css", "Jellyfin.Plugin.Mediarow.Web.mediarow-player.css" })
         {
             using Stream? stream = assembly.GetManifestResourceStream(resource);
             if (stream == null)
