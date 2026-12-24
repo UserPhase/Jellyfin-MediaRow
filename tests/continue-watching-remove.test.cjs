@@ -218,6 +218,7 @@ function createFakeDom() {
             if (s === '.mediarowMultiRemoveCancel') return this.classList.contains('mediarowMultiRemoveCancel');
             if (s === '.mediarowMultiRemoveOk') return this.classList.contains('mediarowMultiRemoveOk');
             if (s === '.section10') return this.classList.contains('section10');
+            if (s === 'dialog[open]') return this.tagName === 'DIALOG' && this.open === true;
             if (s === '.sectionTitle') return this.classList.contains('sectionTitle');
             if (s === 'h2') return this.tagName === 'H2';
             if (s === '.headerText') return this.classList.contains('headerText');
@@ -675,9 +676,37 @@ test('multi-select actionSheet injects Remove for selected CW/Next Up cards with
     // Reused multi-select sheet refreshes its label when selection changes (Next Up only).
     cwChk.checked = false;
     nextUpChk.checked = true;
-    h.doc.body.appendChild(dlg);
+    if (!dlg.parentNode) h.doc.body.appendChild(dlg);
     h.triggerObserver();
     assert.equal(multiBtn.querySelector('.actionSheetItemText').textContent, 'Remove from Next Up');
+});
+
+test('single-item Remove never yanks dialogContainer out of DOM mid-animation (prevents stuck backdrop)', async () => {
+    const h = createActionSheetHarness('ok');
+    const cw = h.buildStockSection({ title: 'Continue Watching', monitor: 'videoplayback,markplayed', cardId: 'ep-anim', cardTitle: 'Slow Close', posTicks: 200000 });
+
+    // Open a sheet whose Jellyfin close handler animates asynchronously instead of removing immediately.
+    const dlgContainer = new h.FakeElement('div', 'dialogContainer');
+    const sheet = new h.FakeElement('div', 'focuscontainer dialog actionSheet opened');
+    const scroller = new h.FakeElement('div', 'actionSheetScroller');
+    scroller.appendChild(new h.FakeElement('button', 'listItem listItem-button actionSheetMenuItem emby-button', { 'data-id': 'play' }, 'Play'));
+    scroller.appendChild(new h.FakeElement('button', 'listItem listItem-button actionSheetMenuItem emby-button', { 'data-id': 'delete' }, 'Delete'));
+    sheet.appendChild(scroller);
+    dlgContainer.appendChild(sheet);
+    h.doc.body.appendChild(dlgContainer);
+
+    h.doc.emit('click', { target: cw.menuBtn });
+    h.triggerObserver();
+    const btn = scroller.querySelector('[data-mediarow-action="remove-continue-watching"]');
+    assert.ok(btn);
+
+    btn.click();
+    await new Promise(resolve => setImmediate(resolve));
+
+    // Mediarow must NOT force-remove dialogContainer (which orphans .dialogBackdropOpened in Jellyfin Web).
+    assert.equal(dlgContainer.parentNode, h.doc.body);
+    assert.deepEqual(h.calls, ['POST /Mediarow/Home/ContinueWatching/Hide/ep-anim?userId=user-a']);
+    assert.equal(cw.card.style.display, 'none');
 });
 
 test('performMultiRemove toasts the succeeding item name on partial failure', async () => {

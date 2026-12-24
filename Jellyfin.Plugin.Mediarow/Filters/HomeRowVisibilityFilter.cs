@@ -1,3 +1,4 @@
+using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Mediarow.Models;
 using Jellyfin.Plugin.Mediarow.Services;
 using MediaBrowser.Model.Dto;
@@ -39,6 +40,14 @@ public sealed class HomeRowVisibilityFilter(
         {
             await next().ConfigureAwait(false);
             return;
+        }
+
+        // Prevent browsers and reverse proxies from caching Continue Watching / Next Up responses
+        // so removing an item takes effect immediately on refresh instead of waiting for cache expiry.
+        if (context.HttpContext.Response != null)
+        {
+            context.HttpContext.Response.Headers.CacheControl = "no-store";
+            context.HttpContext.Response.Headers.Pragma = "no-cache";
         }
 
         Guid requestedUserId = context.ActionArguments.TryGetValue("userId", out object? userArg) && userArg is Guid parsedUserId
@@ -127,6 +136,14 @@ public sealed class HomeRowVisibilityFilter(
             return HomeSurface.ContinueWatching;
         }
 
+        if (string.Equals(controller, "Items", StringComparison.OrdinalIgnoreCase) &&
+            (string.Equals(action, "GetItems", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(action, "GetItemsByUserIdLegacy", StringComparison.OrdinalIgnoreCase)) &&
+            IsResumableOnlyQuery(context))
+        {
+            return HomeSurface.ContinueWatching;
+        }
+
         if (string.Equals(controller, "TvShows", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(action, "GetNextUp", StringComparison.OrdinalIgnoreCase))
         {
@@ -171,6 +188,36 @@ public sealed class HomeRowVisibilityFilter(
         }
 
         return HomeSurface.None;
+    }
+
+    private static bool IsResumableOnlyQuery(ActionExecutingContext context)
+    {
+        if (context.ActionArguments.TryGetValue("searchTerm", out object? searchObj) &&
+            searchObj is string search && !string.IsNullOrWhiteSpace(search))
+        {
+            return false;
+        }
+
+        if (context.ActionArguments.TryGetValue("ids", out object? idsObj) &&
+            idsObj is IEnumerable<Guid> ids && ids.Any())
+        {
+            return false;
+        }
+
+        if (context.ActionArguments.TryGetValue("filters", out object? filtersObj) &&
+            filtersObj is IEnumerable<ItemFilter> filters)
+        {
+            return filters.Contains(ItemFilter.IsResumable);
+        }
+
+        var query = context.HttpContext?.Request?.Query;
+        if (query != null && query.TryGetValue("filters", out var rawFilters))
+        {
+            return rawFilters.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Any(value => string.Equals(value, "IsResumable", StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
     }
 
     private static bool IsHidden(

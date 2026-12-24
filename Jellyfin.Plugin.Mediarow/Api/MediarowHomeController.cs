@@ -462,6 +462,10 @@ public sealed class MediarowHomeController : ControllerBase
 
         _preferenceStore.HideContinueWatching(targetUserId, hiddenIds);
         _resumeTracker.DismissResumeItems(targetUserId, itemId, identity, hiddenIds);
+        if (Response != null)
+        {
+            Response.Headers.CacheControl = "no-store";
+        }
         return Ok(new { Success = true, ItemId = itemId });
     }
 
@@ -512,6 +516,10 @@ public sealed class MediarowHomeController : ControllerBase
         }
 
         _preferenceStore.HideNextUp(targetUserId, hiddenIds);
+        if (Response != null)
+        {
+            Response.Headers.CacheControl = "no-store";
+        }
         return Ok(new { Success = true, ItemId = itemId });
     }
 

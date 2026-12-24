@@ -26,7 +26,8 @@ public sealed class AioStreamsPlaybackFilter(
     DynamicItemCache? itemCache = null,
     PlaybackItemResolver? playbackResolver = null,
     UserPermissionGuard? guard = null,
-    IUserManager? userManager = null) : IAsyncActionFilter
+    IUserManager? userManager = null,
+    VirtualResumeTracker? virtualResumeTracker = null) : IAsyncActionFilter
 {
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
@@ -43,22 +44,67 @@ public sealed class AioStreamsPlaybackFilter(
         var originalItemId = itemId;
         var item = libraryManager.GetItemById(itemId);
         bool resolvedFromVirtual = false;
-        if (item == null && itemCache?.GetItem(itemId) is { } cached && SearchResultFactory.IsDynamicItem(cached))
+        UserSessionContext? preResolvedSession = null;
+        BaseItemDto? cached = null;
+        bool fromResumeSnapshot = false;
+        if (item == null)
+        {
+            var cacheHit = itemCache?.GetItem(itemId);
+            if (cacheHit != null && SearchResultFactory.IsDynamicItem(cacheHit))
+            {
+                cached = cacheHit;
+            }
+            else if (virtualResumeTracker != null)
+            {
+                Guid snapshotUserId = context.ActionArguments.TryGetValue("userId", out var snapshotUserArg) && snapshotUserArg is Guid parsedSnapshotUser
+                    ? parsedSnapshotUser
+                    : Guid.Empty;
+                if (guard != null)
+                {
+                    var snapshotAccess = guard.Resolve(context.HttpContext.User, snapshotUserId);
+                    if (snapshotAccess.Succeeded)
+                    {
+                        preResolvedSession = snapshotAccess.Context!;
+                        var tracked = virtualResumeTracker.GetTrackedItem(preResolvedSession.UserId, itemId);
+                        if (tracked != null && SearchResultFactory.IsDynamicItem(tracked))
+                        {
+                            cached = tracked;
+                            fromResumeSnapshot = true;
+                        }
+                    }
+                }
+                else if (snapshotUserId != Guid.Empty)
+                {
+                    var tracked = virtualResumeTracker.GetTrackedItem(snapshotUserId, itemId);
+                    if (tracked != null && SearchResultFactory.IsDynamicItem(tracked))
+                    {
+                        cached = tracked;
+                        fromResumeSnapshot = true;
+                    }
+                }
+            }
+        }
+
+        if (item == null && cached != null)
         {
             Guid requestedUserId = context.ActionArguments.TryGetValue("userId", out var userIdObj) && userIdObj is Guid extracted
                 ? extracted
                 : Guid.Empty;
-            UserSessionContext? session = null;
+            UserSessionContext? session = preResolvedSession;
             if (guard != null)
             {
-                var access = guard.Resolve(context.HttpContext.User, requestedUserId);
-                if (!access.Succeeded)
+                if (session == null)
                 {
-                    context.Result = access.Failure == UserAccessFailure.Unauthenticated ? new UnauthorizedResult() : new ForbidResult();
-                    return;
+                    var access = guard.Resolve(context.HttpContext.User, requestedUserId);
+                    if (!access.Succeeded)
+                    {
+                        context.Result = access.Failure == UserAccessFailure.Unauthenticated ? new UnauthorizedResult() : new ForbidResult();
+                        return;
+                    }
+
+                    session = access.Context!;
                 }
 
-                session = access.Context!;
                 if (!guard.CanView(session, cached))
                 {
                     context.Result = new NotFoundResult();
@@ -84,11 +130,15 @@ public sealed class AioStreamsPlaybackFilter(
                 if (cached.Type == BaseItemKind.Movie)
                 {
                     provider.PrefetchMovieStreams(cached.ProviderIds?.GetValueOrDefault("Imdb"));
-                    resolved = await playbackResolver.ResolveAsync(cached, context.HttpContext.RequestAborted).ConfigureAwait(false);
+                    var resolveInput = fromResumeSnapshot ? VirtualItemProjection.WithoutUserData(cached) : cached;
+                    resolved = await playbackResolver.ResolveAsync(
+                        resolveInput,
+                        context.HttpContext.RequestAborted,
+                        alreadyEnriched: fromResumeSnapshot).ConfigureAwait(false);
                 }
                 else
                 {
-                    var parentSeries = ResolveVirtualParentSeries(cached, itemCache);
+                    var parentSeries = ResolveVirtualParentSeries(cached, itemCache, virtualResumeTracker, session?.UserId ?? Guid.Empty);
                     if (parentSeries == null || cached.ParentIndexNumber is not int seasonNumber || cached.IndexNumber is not int episodeNumber)
                     {
                         context.Result = new ObjectResult(new { Error = "This virtual episode must be prepared from its series before playback." }) { StatusCode = 409 };
@@ -357,12 +407,25 @@ public sealed class AioStreamsPlaybackFilter(
         return Guid.TryParse(trimmed, out var parsed) && (parsed == itemId || parsed == originalItemId);
     }
 
-    private static BaseItemDto? ResolveVirtualParentSeries(BaseItemDto episode, DynamicItemCache? cache)
+    private static BaseItemDto? ResolveVirtualParentSeries(
+        BaseItemDto episode,
+        DynamicItemCache? cache,
+        VirtualResumeTracker? resumeTracker,
+        Guid userId)
     {
-        if (episode.SeriesId is Guid seriesId && seriesId != Guid.Empty &&
-            cache?.GetItem(seriesId) is { Type: BaseItemKind.Series } cached)
+        if (episode.SeriesId is Guid seriesId && seriesId != Guid.Empty)
         {
-            return cached;
+            if (cache?.GetItem(seriesId) is { Type: BaseItemKind.Series } cached)
+            {
+                return cached;
+            }
+
+            if (userId != Guid.Empty &&
+                resumeTracker?.GetTrackedItem(userId, seriesId) is { Type: BaseItemKind.Series } tracked &&
+                SearchResultFactory.IsDynamicItem(tracked))
+            {
+                return VirtualItemProjection.WithoutUserData(tracked);
+            }
         }
 
         var providerIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

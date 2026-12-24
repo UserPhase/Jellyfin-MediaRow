@@ -16,6 +16,8 @@ public class DynamicItemEndpointsFilter : IAsyncActionFilter, IOrderedFilter
 {
     private readonly DynamicItemCache _itemCache;
     private readonly ILogger<DynamicItemEndpointsFilter> _logger;
+    private readonly VirtualResumeTracker? _virtualResumeTracker;
+    private readonly UserPermissionGuard? _guard;
 
     // Endpoints that we should intercept for dynamic items
     private static readonly HashSet<string> InterceptedActions = new(StringComparer.OrdinalIgnoreCase)
@@ -31,10 +33,14 @@ public class DynamicItemEndpointsFilter : IAsyncActionFilter, IOrderedFilter
 
     public DynamicItemEndpointsFilter(
         DynamicItemCache itemCache,
-        ILogger<DynamicItemEndpointsFilter> logger)
+        ILogger<DynamicItemEndpointsFilter> logger,
+        VirtualResumeTracker? virtualResumeTracker = null,
+        UserPermissionGuard? guard = null)
     {
         _itemCache = itemCache;
         _logger = logger;
+        _virtualResumeTracker = virtualResumeTracker;
+        _guard = guard;
     }
 
     // Run before other filters
@@ -64,8 +70,31 @@ public class DynamicItemEndpointsFilter : IAsyncActionFilter, IOrderedFilter
             return;
         }
 
-        // Check if this is a dynamic item in our cache
+        // Check if this is a dynamic item in our cache (or user-scoped resume snapshot after cache expiry/restart)
         var cachedItem = _itemCache.GetItem(itemId);
+        if (cachedItem == null && _virtualResumeTracker != null)
+        {
+            Guid requestedUserId = context.ActionArguments.TryGetValue("userId", out var userIdObj) && userIdObj is Guid parsedUser
+                ? parsedUser
+                : Guid.Empty;
+            if (_guard != null)
+            {
+                var access = _guard.Resolve(context.HttpContext.User, requestedUserId);
+                if (access.Succeeded)
+                {
+                    var tracked = _virtualResumeTracker.GetTrackedItem(access.Context!.UserId, itemId);
+                    if (tracked != null && SearchResultFactory.IsDynamicItem(tracked) && _guard.CanView(access.Context!, tracked))
+                    {
+                        cachedItem = tracked;
+                    }
+                }
+            }
+            else if (requestedUserId != Guid.Empty)
+            {
+                cachedItem = _virtualResumeTracker.GetTrackedItem(requestedUserId, itemId);
+            }
+        }
+
         if (cachedItem == null)
         {
             await next();

@@ -439,34 +439,38 @@ public class SeasonEpisodeFilter : IAsyncActionFilter, IOrderedFilter
             }
         }
 
-        if (result.Items.Count == 0 || IsResumableDisabled(context))
+        if (result.Items.Count == 0)
         {
             return;
         }
 
-        var nextUpSeriesIds = result.Items
-            .Where(item => item.SeriesId is { } id && id != Guid.Empty)
-            .Select(item => item.SeriesId!.Value)
-            .Distinct()
-            .ToArray();
-        if (nextUpSeriesIds.Length == 0)
+        if (!IsResumableDisabled(context))
         {
-            return;
+            var nextUpSeriesIds = result.Items
+                .Where(item => item.SeriesId is { } id && id != Guid.Empty)
+                .Select(item => item.SeriesId!.Value)
+                .Distinct()
+                .ToArray();
+            if (nextUpSeriesIds.Length > 0)
+            {
+                var resumeEpisodes = _seriesResumeResolver.FindResumeEpisodes(user, nextUpSeriesIds);
+                if (resumeEpisodes.Count > 0)
+                {
+                    // Jellyfin only advances Next Up after an episode is finished; show the episode the user is part-way through instead.
+                    var dtoOptions = new DtoOptions(true);
+                    result.Items = result.Items
+                        .Select(item => item.SeriesId is { } id && resumeEpisodes.TryGetValue(id, out var episode) && episode.Id != item.Id && episode.IsVisible(user, false) && episode.IsVisibleStandalone(user)
+                            ? _dtoService.GetBaseItemDto(episode, dtoOptions, user)
+                            : item)
+                        .ToArray();
+                }
+            }
         }
 
-        var resumeEpisodes = _seriesResumeResolver.FindResumeEpisodes(user, nextUpSeriesIds);
-        if (resumeEpisodes.Count == 0)
+        if (_libraryManager.GetItemById(result.Items[0].Id) is Episode topGlobalNextUp)
         {
-            return;
+            _nativeAioProvider?.PrefetchEpisodeStreams(topGlobalNextUp);
         }
-
-        // Jellyfin only advances Next Up after an episode is finished; show the episode the user is part-way through instead.
-        var dtoOptions = new DtoOptions(true);
-        result.Items = result.Items
-            .Select(item => item.SeriesId is { } id && resumeEpisodes.TryGetValue(id, out var episode) && episode.Id != item.Id && episode.IsVisible(user, false) && episode.IsVisibleStandalone(user)
-                ? _dtoService.GetBaseItemDto(episode, dtoOptions, user)
-                : item)
-            .ToArray();
     }
 
     private async Task HandleGetNextUp(ActionExecutingContext context, ActionExecutionDelegate next)

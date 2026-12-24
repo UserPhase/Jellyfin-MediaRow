@@ -716,6 +716,47 @@ public sealed class ContinueWatchingRemovalTests
         Assert.Empty(bobPrefs.HiddenNextUpIds);
     }
 
+    [Fact]
+    public async Task HomeRowVisibilityFilter_SetsNoStoreCacheControlAndFiltersIsResumableItemsQuery()
+    {
+        using var env = new Fixture();
+        var store = new UserPreferenceStore(env.Root, NullLogger<UserPreferenceStore>.Instance);
+        var filter = new HomeRowVisibilityFilter(store, env.Guard());
+
+        var hiddenMovie = new BaseItemDto { Id = Guid.NewGuid(), Name = "Hidden CW", Type = BaseItemKind.Movie };
+        var visibleMovie = new BaseItemDto { Id = Guid.NewGuid(), Name = "Visible CW", Type = BaseItemKind.Movie };
+
+        // Even before any item is hidden, Continue Watching sets Cache-Control: no-store so refreshes are never stale.
+        var initialCtx = env.ActionContext(env.UserA, "Items", "GetResumeItems", new() { ["userId"] = env.UserA.Id });
+        await filter.OnActionExecutionAsync(initialCtx, () => Task.FromResult(
+            new ActionExecutedContext(initialCtx, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>([hiddenMovie, visibleMovie]))
+            }));
+        Assert.Equal("no-store", initialCtx.HttpContext.Response.Headers.CacheControl.ToString());
+
+        // After hiding, Items.GetItems with Filters=IsResumable also strips the hidden item.
+        store.HideContinueWatching(env.UserA.Id, [hiddenMovie.Id]);
+        var resumableCtx = env.ActionContext(env.UserA, "Items", "GetItems", new()
+        {
+            ["userId"] = env.UserA.Id,
+            ["filters"] = new[] { ItemFilter.IsResumable }
+        });
+        ActionExecutedContext? executed = null;
+        await filter.OnActionExecutionAsync(resumableCtx, () =>
+        {
+            executed = new ActionExecutedContext(resumableCtx, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>([hiddenMovie, visibleMovie]))
+            };
+            return Task.FromResult(executed);
+        });
+
+        Assert.Equal("no-store", resumableCtx.HttpContext.Response.Headers.CacheControl.ToString());
+        var result = Assert.IsType<QueryResult<BaseItemDto>>(Assert.IsType<OkObjectResult>(executed!.Result).Value);
+        Assert.Equal([visibleMovie.Id], result.Items.Select(i => i.Id).ToArray());
+    }
+
     public class Proxy<T> : DispatchProxy where T : class
     {
         private Func<MethodInfo, object?[]?, object?> _invoke = null!;

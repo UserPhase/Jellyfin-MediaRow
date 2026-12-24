@@ -335,7 +335,7 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                         {
                             try
                             {
-                                dto.MediaSources = libraryItem is Movie
+                                dto.MediaSources = libraryItem is Movie or Episode
                                     ? await _nativeAioProvider.GetDetailSourcesAsync(libraryItem, context.HttpContext.RequestAborted)
                                     : _nativeAioProvider.GetDetailSources(libraryItem);
                             }

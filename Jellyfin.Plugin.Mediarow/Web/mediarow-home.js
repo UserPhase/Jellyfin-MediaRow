@@ -2372,27 +2372,43 @@
         return false;
     }
 
+    // Safely dismisses an open action sheet via dialog.close() / Escape without ever yanking
+    // .dialogContainer out of the DOM (which would orphan .dialogBackdropOpened and freeze all clicks).
     function closeActionSheetIfOpen(sheet) {
         if (!sheet || !isAttached(sheet)) {
             return;
         }
-        var closeButton = sheet.querySelector ? sheet.querySelector('.btnCloseActionSheet') : null;
-        if (closeButton && typeof closeButton.click === 'function') {
-            closeButton.click();
-            if (!isAttached(sheet)) {
+        try {
+            if (typeof sheet.close === 'function' && sheet.open) {
+                sheet.close();
                 return;
             }
-        }
-        var backdrop = document && document.querySelector ? document.querySelector('.dialogBackdropOpened') : null;
-        if (backdrop && typeof backdrop.click === 'function') {
-            backdrop.click();
-            if (!isAttached(sheet)) {
+            if (document && document.querySelectorAll) {
+                var openDialogs = Array.prototype.slice.call(document.querySelectorAll('dialog[open]'));
+                for (var i = 0; i < openDialogs.length; i++) {
+                    if (typeof openDialogs[i].close === 'function') {
+                        openDialogs[i].close();
+                        return;
+                    }
+                }
+            }
+            var closeButton = sheet.querySelector ? sheet.querySelector('.btnCloseActionSheet') : null;
+            if (closeButton && typeof closeButton.click === 'function') {
+                closeButton.click();
                 return;
             }
-        }
-        var container = findAncestor(sheet, 'dialogContainer') || sheet;
-        if (container && container.parentNode) {
-            container.parentNode.removeChild(container);
+            if (typeof sheet.dispatchEvent === 'function' && typeof KeyboardEvent === 'function') {
+                sheet.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: 'Escape',
+                    code: 'Escape',
+                    keyCode: 27,
+                    which: 27,
+                    bubbles: true,
+                    cancelable: true
+                }));
+            }
+        } catch (error) {
+            // Leave Jellyfin's dialog manager in control rather than stranding its backdrop.
         }
     }
 
@@ -2854,9 +2870,7 @@
                         });
                         return;
                     }
-                    setTimeout(function () {
-                        closeActionSheetIfOpen(sheet);
-                    }, 80);
+                    // Single item: let jellyfin-web's native actionSheet click handler close the sheet and backdrop.
                     performMultiRemove(apiClient, current);
                 }
             );
@@ -2966,10 +2980,7 @@
             var dataId = isNextUp ? 'mediarow-remove-next-up' : 'mediarow-remove-continue-watching';
 
             var menuItem = createActionSheetRemoveItem(label, actionAttr, dataId, ctx.itemId, ctx.sectionKind, sampleItem, function () {
-                // Let jellyfin-web's native click handler close the sheet first; fall back only if still open.
-                setTimeout(function () {
-                    closeActionSheetIfOpen(sheet);
-                }, 80);
+                // Let jellyfin-web's native .actionSheetMenuItem click handler close both the sheet and its backdrop.
                 hideFromHomeSurface(apiClient, { Id: ctx.itemId, Name: displayName }, ctx.card, ctx.sectionKind);
             });
             if (ctx.isMediarowVirtualRow) {
