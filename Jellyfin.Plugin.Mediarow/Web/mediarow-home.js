@@ -504,6 +504,14 @@
         removeFromContinueWatchingRow(apiClient, item.Id);
         showToast('Removed ' + name + ' from Continue Watching.');
         return Promise.resolve(sendJson(apiClient, 'DELETE', url)).then(function () {
+            if (typeof hideStockSectionCard === 'function') {
+                hideStockSectionCard(item.Id, null, 'continueWatching');
+            }
+            if (typeof invalidateJellyfinHomeQueryCache === 'function') {
+                return invalidateJellyfinHomeQueryCache('continueWatching').then(function () {
+                    return true;
+                });
+            }
             return true;
         }, function (error) {
             console.warn('Mediarow could not remove from Continue Watching', error);
@@ -2327,6 +2335,184 @@
         return targets;
     }
 
+    function isQueryClientCandidate(obj) {
+        return !!(obj &&
+            typeof obj === 'object' &&
+            typeof obj.removeQueries === 'function' &&
+            typeof obj.invalidateQueries === 'function' &&
+            typeof obj.getQueryCache === 'function');
+    }
+
+    function findJellyfinQueryClient() {
+        try {
+            var root = (document && document.getElementById && document.getElementById('reactRoot')) ||
+                (document && document.body && document.body.firstElementChild);
+            if (!root) {
+                return null;
+            }
+            var fiber = null;
+            var keys = Object.keys(root);
+            for (var i = 0; i < keys.length; i++) {
+                if (keys[i].indexOf('__reactContainer$') === 0 || keys[i].indexOf('__reactFiber$') === 0) {
+                    fiber = root[keys[i]];
+                    break;
+                }
+            }
+            if (!fiber) {
+                return null;
+            }
+            var queue = [fiber.current || fiber];
+            var visited = 0;
+            var maxNodes = 80;
+            while (queue.length && visited < maxNodes) {
+                var node = queue.shift();
+                if (!node || typeof node !== 'object') {
+                    continue;
+                }
+                visited++;
+                var props = node.memoizedProps || node.pendingProps;
+                if (props) {
+                    if (isQueryClientCandidate(props.client)) {
+                        return props.client;
+                    }
+                    if (isQueryClientCandidate(props.value)) {
+                        return props.value;
+                    }
+                }
+                if (node.child) {
+                    queue.push(node.child);
+                }
+                if (node.sibling) {
+                    queue.push(node.sibling);
+                }
+            }
+        } catch (error) {
+            // Ignore when React internals are unavailable.
+        }
+        return null;
+    }
+
+    function matchesHomeSurfaceQueryKey(queryKey, sectionKind) {
+        if (!Array.isArray(queryKey)) {
+            return false;
+        }
+        var targets = sectionKind === 'nextUp'
+            ? ['NextUp', 'SuggestionSectionWithItems']
+            : ['ResumeItems', 'SuggestionSectionWithItems'];
+        for (var i = 0; i < queryKey.length; i++) {
+            if (typeof queryKey[i] === 'string' && targets.indexOf(queryKey[i]) !== -1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Jellyfin 12.x persists TanStack Query's 60-second staleTime cache to IndexedDB
+    // (keyval-store/keyval/jellyfin-query-cache). Prune affected home rows immediately so
+    // an instant browser refresh or SPA back-navigation fetches fresh filtered data.
+    function pruneIndexedDbQueryCache(sectionKind) {
+        try {
+            var idb = (typeof window !== 'undefined' && window.indexedDB) ||
+                (typeof indexedDB !== 'undefined' ? indexedDB : null);
+            if (!idb || typeof idb.open !== 'function') {
+                return Promise.resolve();
+            }
+            return new Promise(function (resolve) {
+                var settled = false;
+                var timer = setTimeout(function () {
+                    done();
+                }, 500);
+                function done() {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve();
+                }
+
+                var createdNew = false;
+                var openReq;
+                try {
+                    openReq = idb.open('keyval-store');
+                } catch (error) {
+                    done();
+                    return;
+                }
+                openReq.onupgradeneeded = function (event) {
+                    // Do not create keyval-store on older Jellyfin Web builds that do not use it.
+                    createdNew = true;
+                    try {
+                        if (event && event.target && event.target.transaction) {
+                            event.target.transaction.abort();
+                        }
+                    } catch (e) {}
+                };
+                openReq.onerror = done;
+                openReq.onblocked = done;
+                openReq.onsuccess = function () {
+                    var db = openReq.result;
+                    if (createdNew || !db || !db.objectStoreNames || !db.objectStoreNames.contains('keyval')) {
+                        if (db && typeof db.close === 'function') {
+                            try { db.close(); } catch (e) {}
+                        }
+                        done();
+                        return;
+                    }
+                    try {
+                        var tx = db.transaction('keyval', 'readwrite');
+                        var store = tx.objectStore('keyval');
+                        var getReq = store.get('jellyfin-query-cache');
+                        getReq.onsuccess = function () {
+                            var record = getReq.result;
+                            if (record && record.clientState && Array.isArray(record.clientState.queries)) {
+                                var before = record.clientState.queries.length;
+                                var filtered = record.clientState.queries.filter(function (entry) {
+                                    return !(entry && matchesHomeSurfaceQueryKey(entry.queryKey, sectionKind));
+                                });
+                                if (filtered.length !== before) {
+                                    record.clientState.queries = filtered;
+                                    try {
+                                        store.put(record, 'jellyfin-query-cache');
+                                    } catch (e) {}
+                                }
+                            }
+                        };
+                        tx.oncomplete = function () {
+                            try { db.close(); } catch (e) {}
+                            done();
+                        };
+                        tx.onerror = tx.onabort = function () {
+                            try { db.close(); } catch (e) {}
+                            done();
+                        };
+                    } catch (error) {
+                        try { db.close(); } catch (e) {}
+                        done();
+                    }
+                };
+            });
+        } catch (error) {
+            return Promise.resolve();
+        }
+    }
+
+    function invalidateJellyfinHomeQueryCache(sectionKind) {
+        try {
+            var qc = findJellyfinQueryClient();
+            if (qc) {
+                qc.removeQueries({
+                    predicate: function (query) {
+                        return !!(query && matchesHomeSurfaceQueryKey(query.queryKey, sectionKind));
+                    }
+                });
+            }
+        } catch (error) {
+            // Best-effort in-memory cache eviction.
+        }
+        return pruneIndexedDbQueryCache(sectionKind);
+    }
+
     // Waits for server confirmation before hiding the card and showing the confirmation toast
     // so a failed request never claims the title was removed.
     function hideFromHomeSurface(apiClient, item, sourceCard, sectionKind, silent) {
@@ -2339,10 +2525,12 @@
             if (!isNextUp && typeof removeFromContinueWatchingRow === 'function') {
                 removeFromContinueWatchingRow(apiClient, item.Id);
             }
-            if (!silent) {
-                showToast('Removed ' + name + ' from ' + surfaceLabel + '.');
-            }
-            return true;
+            return invalidateJellyfinHomeQueryCache(sectionKind).then(function () {
+                if (!silent) {
+                    showToast('Removed ' + name + ' from ' + surfaceLabel + '.');
+                }
+                return true;
+            });
         }, function (error) {
             console.warn('Mediarow could not remove from ' + surfaceLabel, error);
             if (!silent) {

@@ -744,3 +744,150 @@ test('performMultiRemove toasts the succeeding item name on partial failure', as
     assert.equal(calls.length, 2);
     assert.deepEqual(toasts, ['Removed Succeeded Show from Next Up.']);
 });
+
+test('invalidateJellyfinHomeQueryCache evicts matching React Query keys and prunes IndexedDB jellyfin-query-cache', async () => {
+    const queries = [
+        { queryKey: ['User', 'user-a', 'ResumeItems', { mediaTypes: ['Video'] }] },
+        { queryKey: ['User', 'user-a', 'NextUp', { enableResumable: false }] },
+        { queryKey: ['SuggestionSectionWithItems', 'parent-1', {}] },
+        { queryKey: ['User', 'user-a', 'Views', {}] },
+        { queryKey: ['User', 'user-a', 'LatestMedia', {}] }
+    ];
+    const keyLabel = q => (typeof q.queryKey[2] === 'string' ? q.queryKey[2] : q.queryKey[0]);
+    let removedByQc = [];
+    const fakeQueryClient = {
+        getQueryCache: () => ({ getAll: () => queries }),
+        invalidateQueries: () => {},
+        removeQueries: ({ predicate }) => {
+            removedByQc = queries.filter(predicate).map(keyLabel);
+        }
+    };
+
+    const reactRoot = {
+        __reactContainer$test: {
+            child: {
+                memoizedProps: { client: fakeQueryClient }
+            }
+        }
+    };
+
+    let storedRecord = {
+        buster: '12.4',
+        timestamp: Date.now(),
+        clientState: {
+            queries: queries.map(q => ({ queryKey: q.queryKey, state: { data: { Items: [] } } }))
+        }
+    };
+    let closedDb = false;
+    const fakeIndexedDB = {
+        open(name) {
+            assert.equal(name, 'keyval-store');
+            const req = {};
+            setImmediate(() => {
+                req.result = {
+                    objectStoreNames: { contains: store => store === 'keyval' },
+                    close() { closedDb = true; },
+                    transaction(storeName, mode) {
+                        assert.equal(storeName, 'keyval');
+                        assert.equal(mode, 'readwrite');
+                        const tx = {
+                            objectStore() {
+                                return {
+                                    get(key) {
+                                        assert.equal(key, 'jellyfin-query-cache');
+                                        const getReq = { result: storedRecord };
+                                        setImmediate(() => {
+                                            if (getReq.onsuccess) getReq.onsuccess();
+                                            setImmediate(() => { if (tx.oncomplete) tx.oncomplete(); });
+                                        });
+                                        return getReq;
+                                    },
+                                    put(val, key) {
+                                        assert.equal(key, 'jellyfin-query-cache');
+                                        storedRecord = val;
+                                    }
+                                };
+                            }
+                        };
+                        return tx;
+                    }
+                };
+                if (req.onsuccess) req.onsuccess();
+            });
+            return req;
+        }
+    };
+
+    const ctx = vm.createContext({
+        Promise,
+        setTimeout,
+        clearTimeout,
+        document: {
+            getElementById: id => (id === 'reactRoot' ? reactRoot : null)
+        },
+        window: { indexedDB: fakeIndexedDB }
+    });
+    const fnCode = source.slice(
+        source.indexOf('    function isQueryClientCandidate('),
+        source.indexOf('    // Waits for server confirmation before hiding the card')
+    );
+    vm.runInContext(fnCode, ctx);
+
+    await ctx.invalidateJellyfinHomeQueryCache('continueWatching');
+
+    assert.deepEqual(removedByQc, ['ResumeItems', 'SuggestionSectionWithItems']);
+    assert.equal(closedDb, true);
+    assert.deepEqual(
+        storedRecord.clientState.queries.map(keyLabel),
+        ['NextUp', 'Views', 'LatestMedia']
+    );
+
+    // Next Up invalidation removes NextUp without disturbing Views/LatestMedia.
+    removedByQc = [];
+    await ctx.invalidateJellyfinHomeQueryCache('nextUp');
+    assert.deepEqual(removedByQc, ['NextUp', 'SuggestionSectionWithItems']);
+    assert.deepEqual(
+        storedRecord.clientState.queries.map(keyLabel),
+        ['Views', 'LatestMedia']
+    );
+});
+
+test('pruneIndexedDbQueryCache aborts cleanly when keyval-store does not exist (older Jellyfin Web)', async () => {
+    let aborted = false;
+    const fakeIndexedDB = {
+        open() {
+            const req = {};
+            setImmediate(() => {
+                if (req.onupgradeneeded) {
+                    req.onupgradeneeded({
+                        target: {
+                            transaction: {
+                                abort() {
+                                    aborted = true;
+                                    if (req.onerror) req.onerror();
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            return req;
+        }
+    };
+
+    const ctx = vm.createContext({
+        Promise,
+        setTimeout,
+        clearTimeout,
+        document: { getElementById: () => null },
+        window: { indexedDB: fakeIndexedDB }
+    });
+    const fnCode = source.slice(
+        source.indexOf('    function isQueryClientCandidate('),
+        source.indexOf('    // Waits for server confirmation before hiding the card')
+    );
+    vm.runInContext(fnCode, ctx);
+
+    await ctx.invalidateJellyfinHomeQueryCache('continueWatching');
+    assert.equal(aborted, true);
+});
