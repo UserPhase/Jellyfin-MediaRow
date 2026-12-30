@@ -9,6 +9,14 @@
     "imageUrl": "https://UserPhase.github.io/Jellyfin-MediaRow/Mediarow.png",
     "versions": [
       {
+        "version": "2.6.0.0",
+        "changelog": "See GitHub releases for changelog",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/UserPhase/Jellyfin-MediaRow/releases/download/v2.6.0/mediarow-2.6.0.zip",
+        "checksum": "c44845d73376c6d0c84ddddd6804ebfe",
+        "timestamp": "2026-12-30T13:48:26Z"
+      },
+      {
         "version": "2.5.9.0",
         "changelog": "See GitHub releases for changelog",
         "targetAbi": "12.0.0.0",
