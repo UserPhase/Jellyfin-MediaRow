@@ -185,7 +185,7 @@ public sealed class AioStreamsPlaybackTests
             Assert.Equal(1, metadataUpdates);
             Assert.False(opened.MediaSource.RequiresOpening);
             Assert.Equal(3000, opened.MediaSource.AnalyzeDurationMs);
-            Assert.False(opened.MediaSource.SupportsDirectPlay); // Required headers must pass through Jellyfin.
+            Assert.True(opened.MediaSource.SupportsDirectPlay); // Non-HLS relayed sources direct-play via Jellyfin's static remote proxy.
             Assert.True(opened.MediaSource.SupportsTranscoding);
             using var reopened = await provider.OpenMediaSource(sources[1].OpenToken, [], default);
             Assert.Equal(3000, reopened.MediaSource.AnalyzeDurationMs);

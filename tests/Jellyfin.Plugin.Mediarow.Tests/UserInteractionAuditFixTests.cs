@@ -271,6 +271,127 @@ public sealed class UserInteractionAuditFixTests
         Assert.Equal(1, payload.TotalRecordCount);
     }
 
+    [Fact]
+    public async Task SearchActionFilter_LimitZero_DeduplicatesOverlappingLibraryItemsAndPreservesCountOnlyLocalQuery()
+    {
+        using var f = new Fixture();
+        f.User.MaxParentalRatingScore = null;
+        f.Config.CatalogProvider = CatalogProvider.StremioAddon;
+        f.Config.StremioCatalogUrl = "https://stremio.test";
+
+        var localMatrix = new MediaBrowser.Controller.Entities.Movies.Movie
+        {
+            Id = Guid.NewGuid(),
+            Name = "Matrix 1999",
+            ProviderIds = new Dictionary<string, string> { ["Imdb"] = "tt0133093" }
+        };
+
+        using var handler = new StubHttpHandler(request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            string json = path.EndsWith("/manifest.json", StringComparison.OrdinalIgnoreCase)
+                ? """{"id":"test","name":"Test","catalogs":[{"type":"movie","id":"top","extra":[{"name":"search"}]}]}"""
+                : """{"metas":[{"id":"tt0133093","type":"movie","name":"Matrix 1999","releaseInfo":"1999"},{"id":"tt0234215","type":"movie","name":"Matrix Reloaded","releaseInfo":"2003"}]}""";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        });
+        var httpFactory = Proxy<IHttpClientFactory>.Create((_, _) => new HttpClient(handler, disposeHandler: false));
+        var library = Proxy<ILibraryManager>.Create((method, _) => method.Name == "GetItemList"
+            ? new List<BaseItem> { localMatrix }
+            : null);
+        var host = Proxy<IServerApplicationHost>.Create((_, _) => "server");
+        var factory = new SearchResultFactory(null!, null!, null!, null!, f.Cache, host, library, NullLogger<SearchResultFactory>.Instance);
+        var direct = new DirectCatalogProvider(null!, null!, NullLogger<DirectCatalogProvider>.Instance);
+        var stremio = new StremioCatalogProvider(httpFactory, f.Memory, NullLogger<StremioCatalogProvider>.Instance);
+        var mediarow = new MediarowService(null!, direct, stremio, factory, library, f.Memory, NullLogger<MediarowService>.Instance);
+        var tracker = new VirtualResumeTracker(f.Paths, NullLogger<VirtualResumeTracker>.Instance);
+        var filter = new SearchActionFilter(mediarow, tracker, f.Guard(library), NullLogger<SearchActionFilter>.Instance);
+
+        var args = new Dictionary<string, object?>
+        {
+            ["searchTerm"] = "Matrix",
+            ["userId"] = f.User.Id,
+            ["includeItemTypes"] = new[] { BaseItemKind.Movie },
+            ["startIndex"] = 5,
+            ["limit"] = 0
+        };
+        var ctx = f.Context("Items", "GetItems", args);
+
+        int? forwardedLimit = null;
+        ActionExecutedContext? executed = null;
+        await filter.OnActionExecutionAsync(ctx, () =>
+        {
+            forwardedLimit = args["limit"] as int?;
+            executed = new ActionExecutedContext(ctx, [], new object())
+            {
+                Result = new OkObjectResult(new QueryResult<BaseItemDto>(0, 1, Array.Empty<BaseItemDto>()))
+            };
+            return Task.FromResult(executed);
+        });
+
+        Assert.Equal(0, forwardedLimit);
+        var ok = Assert.IsType<OkObjectResult>(executed?.Result);
+        var payload = Assert.IsType<QueryResult<BaseItemDto>>(ok.Value);
+        Assert.Empty(payload.Items);
+        Assert.Equal(5, payload.StartIndex);
+        // 1 local (Matrix 1999) + 1 unseen dynamic (Matrix Reloaded); overlapping tt0133093 is not double-counted.
+        Assert.Equal(2, payload.TotalRecordCount);
+    }
+
+    [Fact]
+    public async Task SeasonEpisodeFilter_GetEpisodes_LimitZeroReturnsEmptyPageWithAccurateTotalCount()
+    {
+        using var f = new Fixture();
+        f.User.MaxParentalRatingScore = null;
+        var seriesId = Guid.NewGuid();
+        var seriesDto = new BaseItemDto
+        {
+            Id = seriesId,
+            Name = "Virtual Show",
+            Type = BaseItemKind.Series,
+            ProviderIds = new Dictionary<string, string> { ["Mediarow"] = "virtual", ["Imdb"] = "tt9999999" }
+        };
+        var episodes = new List<BaseItemDto>
+        {
+            new() { Id = Guid.NewGuid(), Name = "Ep 1", Type = BaseItemKind.Episode, SeriesId = seriesId, ParentIndexNumber = 1, IndexNumber = 1, ProviderIds = new Dictionary<string, string> { ["Mediarow"] = "virtual" } },
+            new() { Id = Guid.NewGuid(), Name = "Ep 2", Type = BaseItemKind.Episode, SeriesId = seriesId, ParentIndexNumber = 1, IndexNumber = 2, ProviderIds = new Dictionary<string, string> { ["Mediarow"] = "virtual" } },
+            new() { Id = Guid.NewGuid(), Name = "Ep 3", Type = BaseItemKind.Episode, SeriesId = seriesId, ParentIndexNumber = 1, IndexNumber = 3, ProviderIds = new Dictionary<string, string> { ["Mediarow"] = "virtual" } }
+        };
+        f.Cache.StoreItem(seriesDto);
+        f.Cache.StoreEpisodesForSeries(seriesId, episodes);
+
+        var library = Proxy<ILibraryManager>.Create((method, _) => method.Name switch
+        {
+            "GetItemById" => null,
+            "GetItemList" => new List<BaseItem>(),
+            "GetItemsResult" => new QueryResult<BaseItem>(Array.Empty<BaseItem>()),
+            _ => null
+        });
+        var persistence = new PersistenceService(library, f.Cache, NullLogger<PersistenceService>.Instance);
+        var filter = new SeasonEpisodeFilter(
+            f.Cache, library, f.Users, null!, persistence, null!, f.Guard(library),
+            NullLogger<SeasonEpisodeFilter>.Instance);
+
+        var ctx = f.Context("TvShows", "GetEpisodes", new()
+        {
+            ["seriesId"] = seriesId,
+            ["season"] = 1,
+            ["userId"] = f.User.Id,
+            ["startIndex"] = 0,
+            ["limit"] = 0
+        });
+
+        await filter.OnActionExecutionAsync(ctx, () => throw new Exception("Virtual series episodes should be served directly."));
+
+        var ok = Assert.IsType<OkObjectResult>(ctx.Result);
+        var payload = Assert.IsType<QueryResult<BaseItemDto>>(ok.Value);
+        Assert.Empty(payload.Items);
+        Assert.Equal(0, payload.StartIndex);
+        Assert.Equal(3, payload.TotalRecordCount);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

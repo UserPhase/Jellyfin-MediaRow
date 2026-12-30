@@ -31,6 +31,8 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
     private const int MaxBackgroundProbes = 3;
     private readonly ConcurrentDictionary<string, Lazy<Task<byte[]>>> _probes = new(StringComparer.Ordinal);
     private readonly ConditionalWeakTable<MediaSourceInfo, PendingRelay> _pendingRelays = new();
+    private readonly ConcurrentDictionary<string, ActiveStreamHandle> _activeStreamsByLiveId = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _liveIdByPlaySession = new(StringComparer.Ordinal);
     private readonly IAIOStreamsClient _client;
     private readonly ILibraryManager _libraryManager;
     private readonly IMediaEncoder _encoder;
@@ -290,6 +292,228 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
 
     /// <summary>Revokes a preflight relay ticket that was never handed off to an opened live stream.</summary>
     internal void RevokeUnusedRelay(string? url) => _relay.RevokeUrl(url);
+
+    internal sealed record ActiveStreamHandle(
+        Guid ItemId,
+        Guid OriginalItemId,
+        string SourceId,
+        string LiveStreamId,
+        string? PlaySessionId,
+        string? DisplayFilename,
+        long OpenedTimestamp);
+
+    internal bool IsRelayUrl(string? path) =>
+        !string.IsNullOrEmpty(path) &&
+        path.StartsWith(_relay.BaseUrl + "/Mediarow/AIOStreams/Source/", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsManifestContainer(string? container, string? path)
+    {
+        if (!string.IsNullOrWhiteSpace(container))
+        {
+            foreach (var part in container.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (part.Equals("hls", StringComparison.OrdinalIgnoreCase) ||
+                    part.Equals("applehttp", StringComparison.OrdinalIgnoreCase) ||
+                    part.Equals("dash", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            var pathWithoutQuery = path.Split('?', 2)[0];
+            if (pathWithoutQuery.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+                pathWithoutQuery.EndsWith(".mpd", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal bool IsActiveLiveStream(string? liveStreamId) =>
+        !string.IsNullOrWhiteSpace(liveStreamId) && _activeStreamsByLiveId.ContainsKey(liveStreamId);
+
+    internal bool TryGetActiveStream(string? liveStreamId, out ActiveStreamHandle handle)
+    {
+        if (!string.IsNullOrWhiteSpace(liveStreamId) && _activeStreamsByLiveId.TryGetValue(liveStreamId, out var found))
+        {
+            handle = found;
+            return true;
+        }
+
+        handle = null!;
+        return false;
+    }
+
+    internal bool TryParseOpenTokenItemId(string? openToken, out Guid itemId)
+    {
+        itemId = Guid.Empty;
+        if (string.IsNullOrWhiteSpace(openToken))
+        {
+            return false;
+        }
+
+        var parts = openToken.Trim().Split('_');
+        if (parts.Length == 2)
+        {
+            return Guid.TryParseExact(parts[0], "N", out itemId) && itemId != Guid.Empty;
+        }
+
+        if (parts.Length == 3)
+        {
+            var ownPrefix = GetType().FullName!.GetMD5().ToString("N", CultureInfo.InvariantCulture);
+            var basePrefix = typeof(DynamicAioStreamsMediaSourceProvider).FullName!.GetMD5().ToString("N", CultureInfo.InvariantCulture);
+            if ((parts[0].Equals(ownPrefix, StringComparison.OrdinalIgnoreCase) ||
+                 parts[0].Equals(basePrefix, StringComparison.OrdinalIgnoreCase)) &&
+                Guid.TryParseExact(parts[1], "N", out itemId) &&
+                itemId != Guid.Empty)
+            {
+                return true;
+            }
+        }
+
+        itemId = Guid.Empty;
+        return false;
+    }
+
+    internal void RememberVirtualResolution(Guid userId, Guid nativeItemId, Guid originalItemId)
+    {
+        if (nativeItemId == Guid.Empty || originalItemId == Guid.Empty || nativeItemId == originalItemId)
+        {
+            return;
+        }
+
+        _cache?.Set($"mediarow-virtual-open:{userId:N}:{nativeItemId:N}", originalItemId, TimeSpan.FromMinutes(15));
+    }
+
+    internal bool TryGetRecentVirtualResolution(Guid userId, Guid nativeItemId, out Guid originalItemId)
+    {
+        if (nativeItemId != Guid.Empty &&
+            _cache != null &&
+            _cache.TryGetValue<Guid>($"mediarow-virtual-open:{userId:N}:{nativeItemId:N}", out var found) &&
+            found != Guid.Empty)
+        {
+            originalItemId = found;
+            return true;
+        }
+
+        originalItemId = Guid.Empty;
+        return false;
+    }
+
+    internal bool TryGetNativeItemIdForOriginal(Guid originalItemId, out Guid nativeItemId)
+    {
+        if (originalItemId != Guid.Empty)
+        {
+            ActiveStreamHandle? newest = null;
+            foreach (var candidate in _activeStreamsByLiveId.Values)
+            {
+                if (candidate.OriginalItemId == originalItemId &&
+                    candidate.ItemId != Guid.Empty &&
+                    (newest == null || candidate.OpenedTimestamp > newest.OpenedTimestamp))
+                {
+                    newest = candidate;
+                }
+            }
+
+            if (newest != null)
+            {
+                nativeItemId = newest.ItemId;
+                return true;
+            }
+        }
+
+        nativeItemId = Guid.Empty;
+        return false;
+    }
+
+    internal void BindPlaySession(string? liveStreamId, string? playSessionId, Guid originalItemId, Guid nativeItemId)
+    {
+        if (string.IsNullOrWhiteSpace(liveStreamId) || !_activeStreamsByLiveId.TryGetValue(liveStreamId, out var current))
+        {
+            return;
+        }
+
+        var updated = current with
+        {
+            ItemId = nativeItemId != Guid.Empty ? nativeItemId : current.ItemId,
+            OriginalItemId = originalItemId != Guid.Empty ? originalItemId : current.OriginalItemId,
+            PlaySessionId = !string.IsNullOrWhiteSpace(playSessionId) ? playSessionId : current.PlaySessionId
+        };
+        _activeStreamsByLiveId[liveStreamId] = updated;
+        if (!string.IsNullOrWhiteSpace(updated.PlaySessionId))
+        {
+            _liveIdByPlaySession[updated.PlaySessionId] = liveStreamId;
+        }
+    }
+
+    internal bool TryResolveActiveStream(
+        Guid requestedItemId,
+        string? playSessionId,
+        string? mediaSourceId,
+        bool allowSessionlessLookup,
+        out ActiveStreamHandle handle)
+    {
+        if (!string.IsNullOrWhiteSpace(playSessionId) &&
+            _liveIdByPlaySession.TryGetValue(playSessionId, out var bySessionLiveId) &&
+            _activeStreamsByLiveId.TryGetValue(bySessionLiveId, out var bySession) &&
+            (bySession.ItemId == requestedItemId || bySession.OriginalItemId == requestedItemId) &&
+            (string.IsNullOrWhiteSpace(mediaSourceId) ||
+             bySession.SourceId.Equals(mediaSourceId, StringComparison.OrdinalIgnoreCase)))
+        {
+            handle = bySession;
+            return true;
+        }
+
+        if (allowSessionlessLookup && !string.IsNullOrWhiteSpace(mediaSourceId))
+        {
+            ActiveStreamHandle? newest = null;
+            foreach (var candidate in _activeStreamsByLiveId.Values)
+            {
+                if ((candidate.ItemId == requestedItemId || candidate.OriginalItemId == requestedItemId) &&
+                    candidate.SourceId.Equals(mediaSourceId, StringComparison.OrdinalIgnoreCase) &&
+                    (newest == null || candidate.OpenedTimestamp > newest.OpenedTimestamp))
+                {
+                    newest = candidate;
+                }
+            }
+
+            if (newest != null)
+            {
+                handle = newest;
+                return true;
+            }
+        }
+
+        handle = null!;
+        return false;
+    }
+
+    private void RegisterActiveStream(Guid itemId, MediaSourceInfo source, string? displayFilename)
+    {
+        var handle = new ActiveStreamHandle(
+            itemId,
+            itemId,
+            source.Id,
+            source.LiveStreamId,
+            PlaySessionId: null,
+            displayFilename,
+            System.Diagnostics.Stopwatch.GetTimestamp());
+        _activeStreamsByLiveId[source.LiveStreamId] = handle;
+    }
+
+    private void UnregisterActiveStream(string liveStreamId)
+    {
+        if (_activeStreamsByLiveId.TryRemove(liveStreamId, out var removed) &&
+            !string.IsNullOrWhiteSpace(removed.PlaySessionId))
+        {
+            _liveIdByPlaySession.TryRemove(new KeyValuePair<string, string>(removed.PlaySessionId, liveStreamId));
+        }
+    }
 
     public bool IsMediarowItem(BaseItem item) => ReadMarker(item) != null;
 
@@ -655,14 +879,20 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
                 source.DefaultSubtitleStreamIndex = subtitleIndex;
             }
         }
-        source.SupportsDirectPlay = !source.Path.StartsWith(_relay.BaseUrl + "/Mediarow/AIOStreams/Source/", StringComparison.OrdinalIgnoreCase);
+        // Allow Direct Play for non-HLS streams even when relayed through Mediarow's loopback recovery
+        // proxy: Jellyfin's /Videos/{id}/stream?static=true proxies MediaProtocol.Http sources server-side
+        // with full Range support, while AioStreamsPlaybackFilter rewrites the client-facing response DTO
+        // so native clients (Android, Android TV, Jellyfin Media Player) route through /Videos/{id}/stream
+        // instead of trying to open 127.0.0.1 directly or forcing HLS transcoding.
+        source.SupportsDirectPlay = !IsManifestContainer(source.Container, source.Path);
         source.RequiresOpening = false;
         source.LiveStreamId = Guid.NewGuid().ToString("N");
+        RegisterActiveStream(itemId, source, opened.Candidate.Filename);
         _logger.LogInformation("[Mediarow] Probed selected AIOStreams source {SourceId}: {Count} tracks", source.Id, source.MediaStreams.Count);
         _logger.LogDebug("[Mediarow] Play {PlayId}: opened AIOStreams source {SourceId} for item {ItemId} in {Elapsed:F2} ms (preflightReused={Preflight}, fallback={Fallback}, relay={Relay})",
             playId, source.Id, itemId, System.Diagnostics.Stopwatch.GetElapsedTime(openStarted).TotalMilliseconds,
-            preflightReused, opened.UsedFallback(parts[1]), !source.SupportsDirectPlay);
-        return new RemoteStream(source, _relay);
+            preflightReused, opened.UsedFallback(parts[1]), IsRelayUrl(source.Path));
+        return new RemoteStream(source, _relay, UnregisterActiveStream);
     }
 
     private async Task PersistRuntimeAsync(BaseItem item)
@@ -846,7 +1076,7 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         }
     }
 
-    private sealed class RemoteStream(MediaSourceInfo source, AioStreamsHttpRelay relay) : ILiveStream
+    private sealed class RemoteStream(MediaSourceInfo source, AioStreamsHttpRelay relay, Action<string> onClosed) : ILiveStream
     {
         public int ConsumerCount { get; set; } = 1;
         public string OriginalStreamId { get; set; } = source.Id;
@@ -857,6 +1087,7 @@ public class DynamicAioStreamsMediaSourceProvider : IMediaSourceProvider
         public Task Open(CancellationToken openCancellationToken) => Task.CompletedTask;
         public Task Close()
         {
+            onClosed(UniqueId);
             relay.RevokeUrl(MediaSource.Path);
             return Task.CompletedTask;
         }

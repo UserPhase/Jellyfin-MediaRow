@@ -1,5 +1,7 @@
+using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Mediarow.Configuration;
+using Jellyfin.Plugin.Mediarow.Providers;
 using Jellyfin.Plugin.Mediarow.Services;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
@@ -28,7 +30,9 @@ public sealed class SkipSegmentFilter(
     SkipSegmentService segments,
     DynamicItemCache itemCache,
     ILogger<SkipSegmentFilter>? logger = null,
-    MediarowSegmentStore? store = null)
+    MediarowSegmentStore? store = null,
+    PersistenceService? persistenceService = null,
+    DynamicAioStreamsMediaSourceProvider? nativeAioProvider = null)
     : IAsyncActionFilter, IOrderedFilter
 {
     private static readonly MediaSegmentType[] OnlineTypes =
@@ -46,8 +50,29 @@ public sealed class SkipSegmentFilter(
         var config = Config ?? MediarowPlugin.Instance?.Configuration;
         var action = (context.ActionDescriptor as ControllerActionDescriptor)?.ActionName;
         if (config is not { Enabled: true, EnableOnlineSkipSegments: true } ||
-            action is not ("GetItemSegments" or "GetPlaybackInfo" or "GetPostedPlaybackInfo") ||
-            !context.ActionArguments.TryGetValue("itemId", out var idValue) || idValue is not Guid itemId)
+            action is not ("GetItemSegments" or "GetPlaybackInfo" or "GetPostedPlaybackInfo" or "OpenLiveStream"))
+        {
+            await next().ConfigureAwait(false);
+            return;
+        }
+
+        if (action == "OpenLiveStream")
+        {
+            var openExecuted = await next().ConfigureAwait(false);
+            if (openExecuted.Exception == null &&
+                openExecuted.Result is ObjectResult { Value: LiveStreamResponse { MediaSource: { } liveSource } })
+            {
+                var openItem = ResolveOpenLiveStreamItem(context, liveSource);
+                if (SkipSegmentService.BuildRequest(openItem as Video, libraryManager) != null)
+                {
+                    liveSource.HasSegments = true;
+                }
+            }
+
+            return;
+        }
+
+        if (!context.ActionArguments.TryGetValue("itemId", out var idValue) || idValue is not Guid itemId)
         {
             await next().ConfigureAwait(false);
             return;
@@ -190,11 +215,44 @@ public sealed class SkipSegmentFilter(
         });
     }
 
+    private BaseItem? ResolveOpenLiveStreamItem(ActionExecutingContext context, MediaSourceInfo liveSource)
+    {
+        if (nativeAioProvider != null &&
+            nativeAioProvider.TryGetActiveStream(liveSource.LiveStreamId, out var handle) &&
+            libraryManager.GetItemById(handle.ItemId) is { } activeItem && activeItem is Episode or Movie)
+        {
+            return activeItem;
+        }
+
+        if (!string.IsNullOrWhiteSpace(liveSource.Id) &&
+            Guid.TryParse(liveSource.Id, out var sourceGuid) &&
+            ResolveItem(sourceGuid) is { } mappedBySource)
+        {
+            return mappedBySource;
+        }
+
+        if (context.ActionArguments.TryGetValue("itemId", out var argId) && argId is Guid explicitId &&
+            ResolveItem(explicitId) is { } mappedByArg)
+        {
+            return mappedByArg;
+        }
+
+        if (context.ActionArguments.TryGetValue("openLiveStreamDto", out var dtoObj) &&
+            dtoObj?.GetType().GetProperty("ItemId")?.GetValue(dtoObj) is Guid dtoId &&
+            dtoId != Guid.Empty &&
+            ResolveItem(dtoId) is { } mappedByDto)
+        {
+            return mappedByDto;
+        }
+
+        return null;
+    }
+
     private BaseItem? ResolveItem(Guid id)
     {
-        if (libraryManager.GetItemById(id) is Episode or Movie)
+        if (libraryManager.GetItemById(id) is { } directItem && directItem is Episode or Movie)
         {
-            return libraryManager.GetItemById(id);
+            return directItem;
         }
 
         var key = id.ToString("N");
@@ -210,6 +268,86 @@ public sealed class SkipSegmentFilter(
             return directAnimeEpisode;
         }
 
+        if (nativeAioProvider != null &&
+            nativeAioProvider.TryGetNativeItemIdForOriginal(id, out var activeNativeId) &&
+            libraryManager.GetItemById(activeNativeId) is { } activeNativeItem && activeNativeItem is Episode or Movie)
+        {
+            return activeNativeItem;
+        }
+
+        if (persistenceService != null &&
+            itemCache.GetItem(id) is { } cached &&
+            SearchResultFactory.IsDynamicItem(cached))
+        {
+            if (cached.Type == BaseItemKind.Movie &&
+                persistenceService.FindExistingLibraryItem(cached) is Movie nativeMovie)
+            {
+                return nativeMovie;
+            }
+
+            if (cached.Type == BaseItemKind.Episode &&
+                cached.ParentIndexNumber is int seasonNumber &&
+                cached.IndexNumber is int episodeNumber)
+            {
+                var nativeSeries = ResolveNativeSeriesForVirtualEpisode(cached);
+                if (nativeSeries != null)
+                {
+                    var nativeEpisode = libraryManager.GetItemsResult(new InternalItemsQuery
+                        {
+                            ParentId = nativeSeries.Id,
+                            Recursive = true,
+                            IncludeItemTypes = [BaseItemKind.Episode]
+                        }).Items
+                        .OfType<Episode>()
+                        .FirstOrDefault(episode => !episode.IsMissingEpisode &&
+                            episode.ParentIndexNumber == seasonNumber &&
+                            episode.IndexNumber == episodeNumber);
+                    if (nativeEpisode != null)
+                    {
+                        return nativeEpisode;
+                    }
+                }
+            }
+        }
+
         return null;
+    }
+
+    private Series? ResolveNativeSeriesForVirtualEpisode(BaseItemDto episode)
+    {
+        if (episode.SeriesId is Guid seriesId && seriesId != Guid.Empty)
+        {
+            if (libraryManager.GetItemById(seriesId) is Series directSeries)
+            {
+                return directSeries;
+            }
+
+            if (itemCache.GetItem(seriesId) is { Type: BaseItemKind.Series } cachedSeries &&
+                persistenceService!.FindExistingLibraryItem(cachedSeries) is Series persistedSeries)
+            {
+                return persistedSeries;
+            }
+        }
+
+        var providerIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var provider in new[] { "Imdb", "Tvdb", "Tmdb", "AniList" })
+        {
+            if (episode.ProviderIds?.GetValueOrDefault("Series" + provider) is { Length: > 0 } value)
+            {
+                providerIds[provider] = value;
+            }
+        }
+
+        if (providerIds.Count == 0)
+        {
+            return null;
+        }
+
+        return persistenceService!.FindExistingLibraryItem(new BaseItemDto
+        {
+            Type = BaseItemKind.Series,
+            Name = episode.SeriesName,
+            ProviderIds = providerIds
+        }) as Series;
     }
 }

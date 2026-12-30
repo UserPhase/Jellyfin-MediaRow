@@ -20,7 +20,7 @@ namespace Jellyfin.Plugin.Mediarow.Filters;
 /// The tracks Mediarow asked Jellyfin to play. Manual flags mark tracks the client picked itself.
 /// </summary>
 public sealed record TrackDecision(int? AudioStreamIndex, int? SubtitleStreamIndex, bool AudioManual, bool SubtitleManual,
-    IReadOnlyList<MediaStream>? Streams = null)
+    IReadOnlyList<MediaStream>? Streams = null, string? MediaSourceId = null)
 {
     public static string CacheKey(Guid userId, Guid itemId, PlaybackLanguageScope? scope = null)
         => $"mediarow-tracks:{scope}:{userId:N}:{itemId:N}";
@@ -150,6 +150,14 @@ public sealed class LanguagePreferenceFilter(
         MediaSourceInfo defaults;
         if (candidates != null)
         {
+            // GET /Items/{id}/PlaybackInfo cannot open a live stream or accept mediaSourceId/audio/subtitle indices;
+            // probing candidates[0] here would block listing and cache stale track indices if the client opens a
+            // different version via POST /LiveStreams/Open (where OpenMediaSource applies TrackLanguageSelector).
+            if ((context.ActionDescriptor as ControllerActionDescriptor)?.ActionName == "GetPlaybackInfo")
+            {
+                return null;
+            }
+
             var candidate = candidates.FirstOrDefault(source => string.Equals(source.Id, sourceId, StringComparison.OrdinalIgnoreCase));
             if (candidate == null)
             {
@@ -187,7 +195,7 @@ public sealed class LanguagePreferenceFilter(
         var subtitle = subtitleManual ? requestedSubtitle : selection.SubtitleStreamIndex ?? requestedSubtitle;
 
         var pending = new PendingDecision(config, user, item,
-            new TrackDecision(audio ?? defaults.DefaultAudioStreamIndex, subtitle, audioManual, subtitleManual, defaults.MediaStreams),
+            new TrackDecision(audio ?? defaults.DefaultAudioStreamIndex, subtitle, audioManual, subtitleManual, defaults.MediaStreams, defaults.Id),
             defaults.MediaStreams.ToArray(), requestedAudio, requestedSubtitle);
 
         if (audio == requestedAudio && subtitle == requestedSubtitle)

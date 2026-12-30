@@ -90,9 +90,21 @@ public sealed class LanguagePlaybackStartConsumer(
 
         var item = eventArgs.Item;
         var userId = eventArgs.Users[0].Id;
-        if (!cache.TryGetValue<TrackDecision>(TrackDecision.CacheKey(userId, item.Id, config.PlaybackLanguageScope), out var decision) || decision == null)
+        if (!cache.TryGetValue<TrackDecision>(TrackDecision.CacheKey(userId, item.Id, config.PlaybackLanguageScope), out var decision))
         {
-            // The client skipped PlaybackInfo negotiation; decide from the item's stored tracks like Language Failover did.
+            decision = null;
+        }
+        else if (decision != null &&
+            !string.IsNullOrEmpty(decision.MediaSourceId) &&
+            !string.IsNullOrEmpty(eventArgs.MediaSourceId) &&
+            !decision.MediaSourceId.Equals(eventArgs.MediaSourceId, StringComparison.OrdinalIgnoreCase))
+        {
+            decision = null;
+        }
+
+        if (decision == null)
+        {
+            // The client skipped PlaybackInfo negotiation or opened a different version; decide from stored tracks.
             var preference = TrackLanguageSelector.Resolve(config, userId, item, useGlobalFallback: false);
             if (preference == null)
             {

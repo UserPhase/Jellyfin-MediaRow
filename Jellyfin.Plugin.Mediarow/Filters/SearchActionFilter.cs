@@ -111,10 +111,12 @@ public class SearchActionFilter : IAsyncActionFilter, IOrderedFilter
             context.HttpContext.RequestAborted);
 
         // Jellyfin pages its own results, so request everything through the end of this page and page the merge once.
+        // For count-only queries (limit == 0), keep limit = 0 even when startIndex > 0 so Jellyfin does not hydrate
+        // discarded items; MediarowService.SearchAsync already deduplicates against the library via provider IDs.
         context.ActionArguments["startIndex"] = 0;
         if (hasLimit)
         {
-            context.ActionArguments["limit"] = startIndex + limit;
+            context.ActionArguments["limit"] = limit == 0 ? 0 : startIndex + limit;
         }
 
         var resultContext = await next();

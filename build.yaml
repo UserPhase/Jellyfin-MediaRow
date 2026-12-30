@@ -1,6 +1,6 @@
 name: "Jellyfin Mediarow"
 guid: "68cff731-4588-4ab3-aa0d-9ca73648679a"
-version: "2.5.2"
+version: "2.6.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 owner: "UserPhase"
@@ -14,6 +14,13 @@ category: "Metadata"
 artifacts:
   - "Jellyfin.Plugin.Mediarow.dll"
 changelog: |-
+  ## 2.6.0
+  - Fix Direct Play and playback negotiation on Jellyfin Android (ExoPlayer), Android TV, Jellyfin Media Player (mpv), Swiftfin, and Findroid via cloned DTO server-proxy routing, /Videos live-stream bridging, and case-canonicalized mediaSourceId handling
+  - Fix two-step GET /PlaybackInfo -> POST /LiveStreams/Open virtual item remapping, MediaSourceId-scoped track correction, and HasSegments propagation
+  - Add Remove from Continue Watching and Remove from Next Up to Jellyfin Web's three-dot actionSheet menu (single & multi-select) with immediate TanStack/IndexedDB cache invalidation and 2-minute dismissal suppression
+  - Persist online skip segments in Jellyfin's MediaSegments table via IMediaSegmentProvider, add Mediarow: Sync Skip Segments (24h) scheduled task and debounced ItemAdded auto-sync, expand to movies/previews, and add Netflix-style skip button controls with Intro Skipper coexistence
+  - Fix GetIntros wire contract, enableResumable=false on Next Up, limit=0 count queries, search years/genres/personal filters, and clean no-mount when EnableHomeRows is false
+
   ## 2.5.2
   - Fix stream candidates with hop-by-hop/proxy headers being dropped during AIOStreams playback
   - Support opt-in allowlisting of trusted self-hosted stream-proxy hosts and configured AIOStreams origin

@@ -2,6 +2,8 @@
 bin/
 obj/
 out/
+artifacts/
+*.zip
 
 # .NET
 *.dll
@@ -34,6 +36,14 @@ packages/
 # OS files
 .DS_Store
 Thumbs.db
+Desktop.ini
+
+# Backups and temporary files
+*.tmp
+*.bak
+*.before-playback-fix
+*.trx
+*.coverage
 
 # Local credentials and private keys
 .env
@@ -65,3 +75,7 @@ PERSISTENT-MEDIA-PLAN.md
 jellyfin-test/
 install-plugin.sh
 Mediarow.xcf
+scratch/
+.antigravity/
+.cursor/
+.codex/

@@ -1,16 +1,19 @@
 using System.Diagnostics;
 using System.Net;
+using System.Text.Json;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Providers;
 using Jellyfin.Plugin.Mediarow.Services;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.MediaInfo;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Common;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -34,7 +37,28 @@ public sealed class AioStreamsPlaybackFilter(
         var config = MediarowPlugin.Instance?.Configuration;
         if (config?.Enabled == false ||
             config?.StreamProvider != StreamProvider.AIOStreams ||
-            context.ActionDescriptor is not ControllerActionDescriptor { ControllerName: "MediaInfo", ActionName: "GetPlaybackInfo" or "GetPostedPlaybackInfo" } descriptor ||
+            context.ActionDescriptor is not ControllerActionDescriptor descriptor)
+        {
+            await next();
+            return;
+        }
+
+        if (descriptor.ControllerName == "Videos" &&
+            descriptor.ActionName is "GetVideoStream" or "GetVideoStreamByContainer" or "HeadVideoStream" or "HeadVideoStreamByContainer")
+        {
+            TryAttachActiveLiveStreamForStaticVideo(context);
+            await next();
+            return;
+        }
+
+        if (descriptor.ControllerName == "MediaInfo" && descriptor.ActionName == "OpenLiveStream")
+        {
+            await HandleOpenLiveStreamAsync(context, next).ConfigureAwait(false);
+            return;
+        }
+
+        if (descriptor.ControllerName != "MediaInfo" ||
+            descriptor.ActionName is not ("GetPlaybackInfo" or "GetPostedPlaybackInfo") ||
             !context.ActionArguments.TryGetValue("itemId", out var argument) || argument is not Guid itemId)
         {
             await next();
@@ -295,35 +319,36 @@ public sealed class AioStreamsPlaybackFilter(
                             bodyMediaSourceProp.SetValue(body, candidates[0].Id);
                         }
                     }
-                    else if (!candidates.Any(source => source.Id.Equals(selected, StringComparison.OrdinalIgnoreCase)))
+                    else
                     {
-                        // The cached addon list may predate the client's choice (or its link expired): refresh once.
-                        var refreshed = await provider.GetMediaSourcesAsync(item, true, context.HttpContext.RequestAborted).ConfigureAwait(false);
-                        candidates = refreshed as MediaSourceInfo[] ?? refreshed.ToArray();
-
-                        if (!candidates.Any(source => source.Id.Equals(selected, StringComparison.OrdinalIgnoreCase)))
+                        var matched = candidates.FirstOrDefault(source => source.Id.Equals(selected, StringComparison.OrdinalIgnoreCase));
+                        if (matched == null)
                         {
-                            if (candidates.Length == 0)
-                            {
-                                context.Result = new NotFoundObjectResult(new { Error = "No playable HTTP streams were returned for this title." });
-                                return;
-                            }
+                            // The cached addon list may predate the client's choice (or its link expired): refresh once.
+                            var refreshed = await provider.GetMediaSourcesAsync(item, true, context.HttpContext.RequestAborted).ConfigureAwait(false);
+                            candidates = refreshed as MediaSourceInfo[] ?? refreshed.ToArray();
+                            matched = candidates.FirstOrDefault(source => source.Id.Equals(selected, StringComparison.OrdinalIgnoreCase));
 
-                            logger.LogInformation("[Mediarow] Selected stream {SourceId} is no longer offered for item {ItemId}; using the best available stream", selected, itemId);
-                            context.ActionArguments["mediaSourceId"] = candidates[0].Id;
-                            if (bodyMediaSourceProp?.CanWrite == true)
+                            if (matched == null)
                             {
-                                bodyMediaSourceProp.SetValue(body, candidates[0].Id);
+                                if (candidates.Length == 0)
+                                {
+                                    context.Result = new NotFoundObjectResult(new { Error = "No playable HTTP streams were returned for this title." });
+                                    return;
+                                }
+
+                                logger.LogInformation("[Mediarow] Selected stream {SourceId} is no longer offered for item {ItemId}; using the best available stream", selected, itemId);
+                                matched = candidates[0];
                             }
                         }
-                        else if (string.IsNullOrWhiteSpace(selectedArgumentValue) && context.ActionArguments.ContainsKey("mediaSourceId"))
+
+                        // Always canonicalize casing to matched.Id because Jellyfin's MediaInfoController.GetPostedPlaybackInfo
+                        // matches mediaSourceId with case-sensitive StringComparison.Ordinal before calling OpenMediaSource.
+                        context.ActionArguments["mediaSourceId"] = matched.Id;
+                        if (bodyMediaSourceProp?.CanWrite == true)
                         {
-                            context.ActionArguments["mediaSourceId"] = selected;
+                            bodyMediaSourceProp.SetValue(body, matched.Id);
                         }
-                    }
-                    else if (string.IsNullOrWhiteSpace(selectedArgumentValue) && context.ActionArguments.ContainsKey("mediaSourceId"))
-                    {
-                        context.ActionArguments["mediaSourceId"] = selected;
                     }
 
                     // Negotiate with real tracks in this request, not a later client-specific live-stream request.
@@ -352,12 +377,36 @@ public sealed class AioStreamsPlaybackFilter(
             }
             if (executed.Result is ObjectResult { Value: PlaybackInfoResponse result })
             {
-                result.MediaSources = result.MediaSources.Where(source =>
+                var filtered = result.MediaSources.Where(source =>
                     !string.IsNullOrEmpty(source.LiveStreamId) ||
                     candidates.Any(candidate => candidate.Id.Equals(source.Id, StringComparison.OrdinalIgnoreCase))).ToArray();
-                if (result.MediaSources.Count == 0)
+                if (filtered.Length == 0)
                 {
+                    result.MediaSources = filtered;
                     result.ErrorCode = PlaybackErrorCode.NoCompatibleStream;
+                }
+                else
+                {
+                    var isAndroidMobile = IsJellyfinAndroidMobileClient(context.HttpContext.Request);
+                    for (var i = 0; i < filtered.Length; i++)
+                    {
+                        var source = filtered[i];
+                        if (!string.IsNullOrEmpty(source.LiveStreamId))
+                        {
+                            provider.BindPlaySession(source.LiveStreamId, result.PlaySessionId, originalItemId, itemId);
+                        }
+
+                        filtered[i] = PrepareClientMediaSource(source, item, isAndroidMobile);
+                    }
+
+                    if (resolvedFromVirtual && originalItemId != itemId &&
+                        filtered.All(source => string.IsNullOrEmpty(source.LiveStreamId)))
+                    {
+                        var resolvedUserId = ResolveCallerUserId(context);
+                        provider.RememberVirtualResolution(resolvedUserId, itemId, originalItemId);
+                    }
+
+                    result.MediaSources = filtered;
                 }
             }
         }
@@ -388,6 +437,400 @@ public sealed class AioStreamsPlaybackFilter(
             logger.LogDebug("[Mediarow] Play {PlayId}: AIOStreams {Action} for item {ItemId} in {Elapsed:F2} ms",
                 playId, descriptor.ActionName, itemId, elapsed);
         }
+    }
+
+    private async Task HandleOpenLiveStreamAsync(ActionExecutingContext context, ActionExecutionDelegate next)
+    {
+        context.ActionArguments.TryGetValue("openLiveStreamDto", out var dtoArg);
+        context.ActionArguments.TryGetValue("openToken", out var openTokenArg);
+        var openToken = !string.IsNullOrWhiteSpace(openTokenArg as string)
+            ? openTokenArg as string
+            : dtoArg?.GetType().GetProperty("OpenToken")?.GetValue(dtoArg) as string;
+
+        context.ActionArguments.TryGetValue("itemId", out var itemIdArg);
+        var dtoItemIdProp = dtoArg?.GetType().GetProperty("ItemId");
+        var requestedItemId = itemIdArg is Guid argGuid && argGuid != Guid.Empty
+            ? argGuid
+            : dtoItemIdProp?.GetValue(dtoArg) is Guid dtoGuid && dtoGuid != Guid.Empty
+                ? dtoGuid
+                : Guid.Empty;
+
+        var verifiedOriginalItemId = Guid.Empty;
+        var verifiedNativeItemId = Guid.Empty;
+        if (provider.TryParseOpenTokenItemId(openToken, out var tokenNativeId) &&
+            libraryManager.GetItemById(tokenNativeId) is { } tokenNativeItem &&
+            provider.IsMediarowItem(tokenNativeItem))
+        {
+            if (requestedItemId != Guid.Empty &&
+                requestedItemId != tokenNativeId &&
+                libraryManager.GetItemById(requestedItemId) == null &&
+                IsVerifiedVirtualAliasForNative(context, requestedItemId, tokenNativeItem))
+            {
+                verifiedOriginalItemId = requestedItemId;
+                verifiedNativeItemId = tokenNativeId;
+                if (context.ActionArguments.ContainsKey("itemId"))
+                {
+                    context.ActionArguments["itemId"] = tokenNativeId;
+                }
+
+                if (dtoItemIdProp?.CanWrite == true)
+                {
+                    dtoItemIdProp.SetValue(dtoArg, tokenNativeId);
+                }
+            }
+            else if ((requestedItemId == Guid.Empty || requestedItemId == tokenNativeId) &&
+                     provider.TryGetRecentVirtualResolution(ResolveCallerUserId(context), tokenNativeId, out var recentOriginalId) &&
+                     recentOriginalId != tokenNativeId &&
+                     IsVerifiedVirtualAliasForNative(context, recentOriginalId, tokenNativeItem))
+            {
+                verifiedOriginalItemId = recentOriginalId;
+                verifiedNativeItemId = tokenNativeId;
+            }
+        }
+
+        var executed = await next().ConfigureAwait(false);
+        if (executed.Exception != null ||
+            executed.Result is not ObjectResult objectResult ||
+            objectResult.Value is not LiveStreamResponse { MediaSource: { } liveSource } ||
+            !provider.TryGetActiveStream(liveSource.LiveStreamId, out var handle))
+        {
+            return;
+        }
+
+        context.ActionArguments.TryGetValue("playSessionId", out var sessionArg);
+        var playSessionId = !string.IsNullOrWhiteSpace(sessionArg as string)
+            ? sessionArg as string
+            : dtoArg?.GetType().GetProperty("PlaySessionId")?.GetValue(dtoArg) as string;
+        var boundOriginalItemId = verifiedOriginalItemId != Guid.Empty && handle.ItemId == verifiedNativeItemId
+            ? verifiedOriginalItemId
+            : handle.OriginalItemId;
+        provider.BindPlaySession(liveSource.LiveStreamId, playSessionId, boundOriginalItemId, handle.ItemId);
+
+        var item = libraryManager.GetItemById(handle.ItemId);
+        var sanitized = PrepareClientMediaSource(liveSource, item, IsJellyfinAndroidMobileClient(context.HttpContext.Request));
+        if (!ReferenceEquals(sanitized, liveSource))
+        {
+            objectResult.Value = new LiveStreamResponse(sanitized);
+        }
+    }
+
+    private Guid ResolveCallerUserId(ActionExecutingContext context)
+    {
+        Guid requestedUserId = context.ActionArguments.TryGetValue("userId", out var userIdObj) && userIdObj is Guid parsed
+            ? parsed
+            : Guid.Empty;
+        if (guard != null)
+        {
+            var access = guard.Resolve(context.HttpContext.User, requestedUserId);
+            if (access.Succeeded)
+            {
+                return access.Context!.UserId;
+            }
+        }
+
+        if (UserPermissionGuard.TryGetCallerId(context.HttpContext.User, out var callerId))
+        {
+            return callerId;
+        }
+
+        return requestedUserId;
+    }
+
+    private bool IsVerifiedVirtualAliasForNative(ActionExecutingContext context, Guid virtualItemId, BaseItem nativeItem)
+    {
+        BaseItemDto? virtualDto = itemCache?.GetItem(virtualItemId);
+        if (virtualDto == null && virtualResumeTracker != null)
+        {
+            var userId = ResolveCallerUserId(context);
+            if (userId != Guid.Empty)
+            {
+                virtualDto = virtualResumeTracker.GetTrackedItem(userId, virtualItemId);
+            }
+        }
+
+        if (virtualDto == null || !SearchResultFactory.IsDynamicItem(virtualDto))
+        {
+            return false;
+        }
+
+        if (guard != null && context.HttpContext.User.Identity?.IsAuthenticated == true)
+        {
+            var access = guard.Resolve(context.HttpContext.User);
+            if (!access.Succeeded || !guard.CanView(access.Context!, virtualDto))
+            {
+                return false;
+            }
+        }
+
+        return VirtualMatchesNativeItem(virtualDto, nativeItem);
+    }
+
+    private bool VirtualMatchesNativeItem(BaseItemDto virtualDto, BaseItem nativeItem)
+    {
+        if (virtualDto.Type == BaseItemKind.Movie && nativeItem is Movie)
+        {
+            return HasMatchingProviderId(virtualDto.ProviderIds, nativeItem.ProviderIds, ["Imdb", "Tmdb", "Tvdb", "AniList"]);
+        }
+
+        if (virtualDto.Type == BaseItemKind.Episode && nativeItem is Episode nativeEpisode)
+        {
+            if (HasMatchingProviderId(virtualDto.ProviderIds, nativeEpisode.ProviderIds, ["Tvdb", "Tmdb", "Stremio"]))
+            {
+                return true;
+            }
+
+            if (virtualDto.ParentIndexNumber is not int season || virtualDto.IndexNumber is not int episode ||
+                season != nativeEpisode.ParentIndexNumber || episode != nativeEpisode.IndexNumber)
+            {
+                return false;
+            }
+
+            if (virtualDto.SeriesId is Guid virtualSeriesId && virtualSeriesId != Guid.Empty &&
+                virtualSeriesId == nativeEpisode.SeriesId)
+            {
+                return true;
+            }
+
+            var nativeSeries = nativeEpisode.SeriesId != Guid.Empty
+                ? libraryManager.GetItemById(nativeEpisode.SeriesId) as Series
+                : null;
+            if (nativeSeries?.ProviderIds == null || nativeSeries.ProviderIds.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var providerName in new[] { "Imdb", "Tmdb", "Tvdb", "AniList" })
+            {
+                if (virtualDto.ProviderIds?.TryGetValue("Series" + providerName, out var virtualSeriesProviderId) == true &&
+                    !string.IsNullOrWhiteSpace(virtualSeriesProviderId) &&
+                    nativeSeries.ProviderIds.TryGetValue(providerName, out var nativeSeriesProviderId) &&
+                    !string.IsNullOrWhiteSpace(nativeSeriesProviderId) &&
+                    string.Equals(virtualSeriesProviderId.Trim(), nativeSeriesProviderId.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (virtualDto.SeriesId is Guid cachedSeriesId && cachedSeriesId != Guid.Empty &&
+                itemCache?.GetItem(cachedSeriesId) is { Type: BaseItemKind.Series } cachedSeries &&
+                HasMatchingProviderId(cachedSeries.ProviderIds, nativeSeries.ProviderIds, ["Imdb", "Tmdb", "Tvdb", "AniList"]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasMatchingProviderId(
+        IReadOnlyDictionary<string, string>? left,
+        IReadOnlyDictionary<string, string>? right,
+        string[] providerNames)
+    {
+        if (left == null || right == null || left.Count == 0 || right.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var name in providerNames)
+        {
+            var leftVal = left.FirstOrDefault(pair => pair.Key.Equals(name, StringComparison.OrdinalIgnoreCase)).Value;
+            var rightVal = right.FirstOrDefault(pair => pair.Key.Equals(name, StringComparison.OrdinalIgnoreCase)).Value;
+            if (!string.IsNullOrWhiteSpace(leftVal) &&
+                !string.IsNullOrWhiteSpace(rightVal) &&
+                string.Equals(leftVal.Trim(), rightVal.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void TryAttachActiveLiveStreamForStaticVideo(ActionExecutingContext context)
+    {
+        if (!context.ActionArguments.TryGetValue("static", out var staticArg) || staticArg is not true)
+        {
+            return;
+        }
+
+        if (!context.ActionArguments.TryGetValue("itemId", out var itemArg) || itemArg is not Guid requestedItemId)
+        {
+            return;
+        }
+
+        var isAuthenticated = context.HttpContext.User.Identity?.IsAuthenticated == true;
+        if (context.ActionArguments.TryGetValue("liveStreamId", out var existingLiveObj) &&
+            existingLiveObj is string existingLive &&
+            !string.IsNullOrWhiteSpace(existingLive))
+        {
+            if (!provider.TryGetActiveStream(existingLive, out var existingHandle) ||
+                (requestedItemId != existingHandle.ItemId && requestedItemId != existingHandle.OriginalItemId))
+            {
+                return;
+            }
+
+            if (!CanAccessActiveStream(context, existingHandle, isAuthenticated))
+            {
+                return;
+            }
+
+            if (requestedItemId != existingHandle.ItemId)
+            {
+                context.ActionArguments["itemId"] = existingHandle.ItemId;
+            }
+
+            if (context.ActionArguments.TryGetValue("mediaSourceId", out var existingSourceArg) &&
+                existingSourceArg is string existingSource &&
+                !string.IsNullOrWhiteSpace(existingSource) &&
+                existingHandle.SourceId.Equals(existingSource, StringComparison.OrdinalIgnoreCase))
+            {
+                context.ActionArguments["mediaSourceId"] = existingHandle.SourceId;
+            }
+
+            return;
+        }
+
+        context.ActionArguments.TryGetValue("playSessionId", out var playSessionArg);
+        context.ActionArguments.TryGetValue("mediaSourceId", out var mediaSourceArg);
+        var playSessionId = playSessionArg as string;
+        var mediaSourceId = mediaSourceArg as string;
+
+        // Unauthenticated static stream requests (e.g. external players without ApiKey) must present a
+        // matching 128-bit playSessionId; authenticated requests may also fall back to (itemId, mediaSourceId).
+        if (!provider.TryResolveActiveStream(requestedItemId, playSessionId, mediaSourceId, allowSessionlessLookup: isAuthenticated, out var handle))
+        {
+            return;
+        }
+
+        if (!CanAccessActiveStream(context, handle, isAuthenticated))
+        {
+            return;
+        }
+
+        context.ActionArguments["liveStreamId"] = handle.LiveStreamId;
+        context.ActionArguments["mediaSourceId"] = handle.SourceId;
+        if (requestedItemId != handle.ItemId)
+        {
+            context.ActionArguments["itemId"] = handle.ItemId;
+        }
+    }
+
+    private bool CanAccessActiveStream(
+        ActionExecutingContext context,
+        DynamicAioStreamsMediaSourceProvider.ActiveStreamHandle handle,
+        bool isAuthenticated)
+    {
+        if (!isAuthenticated || guard == null)
+        {
+            return true;
+        }
+
+        var access = guard.Resolve(context.HttpContext.User);
+        if (!access.Succeeded)
+        {
+            return false;
+        }
+
+        var nativeItem = libraryManager.GetItemById(handle.ItemId);
+        var user = userManager?.GetUserById(access.Context!.UserId);
+        return guard.CanView(access.Context!, new BaseItemDto { Id = handle.ItemId }) &&
+            (nativeItem == null || userManager == null || (user != null && nativeItem.IsVisibleStandalone(user)));
+    }
+
+    private MediaSourceInfo PrepareClientMediaSource(MediaSourceInfo source, BaseItem? item, bool isAndroidMobile)
+    {
+        var isRelayed = provider.IsRelayUrl(source.Path);
+        var isManifest = DynamicAioStreamsMediaSourceProvider.IsManifestContainer(source.Container, source.Path);
+
+        // Route relayed non-HLS streams (and direct-play non-HLS streams on Jellyfin Android, which hardcodes
+        // APPLICATION_M3U8 for MediaProtocol.Http Direct Play) through Jellyfin's /Videos/{id}/stream?static=true
+        // server proxy by presenting a cloned MediaProtocol.File + IsRemote=false DTO to the client, while leaving
+        // the live RemoteStream inside IMediaSourceManager untouched (Protocol=Http, loopback relay URL).
+        var rewriteToServerStaticProxy = (isRelayed && !isManifest) ||
+            (!isRelayed && !isManifest && source.SupportsDirectPlay && isAndroidMobile);
+
+        if (!rewriteToServerStaticProxy && !isRelayed)
+        {
+            return source;
+        }
+
+        var clone = CloneMediaSource(source);
+        if (rewriteToServerStaticProxy)
+        {
+            clone.Protocol = MediaProtocol.File;
+            clone.IsRemote = false;
+        }
+
+        if (isRelayed)
+        {
+            clone.Path = ResolveDisplayPath(source, item);
+        }
+
+        return clone;
+    }
+
+    private string ResolveDisplayPath(MediaSourceInfo source, BaseItem? item)
+    {
+        if (provider.TryGetActiveStream(source.LiveStreamId, out var handle) &&
+            !string.IsNullOrWhiteSpace(handle.DisplayFilename))
+        {
+            return handle.DisplayFilename;
+        }
+
+        if (!string.IsNullOrWhiteSpace(source.Id) &&
+            itemCache?.GetAIOStreamsMapping(source.Id)?.Filename is { Length: > 0 } mappedFilename)
+        {
+            return mappedFilename;
+        }
+
+        if (!string.IsNullOrWhiteSpace(item?.Path))
+        {
+            return item.Path;
+        }
+
+        var ext = !string.IsNullOrWhiteSpace(source.Container)
+            ? source.Container.Split(',', 2)[0].Trim()
+            : "mkv";
+        return $"stream.{ext}";
+    }
+
+    private static MediaSourceInfo CloneMediaSource(MediaSourceInfo source) =>
+        JsonSerializer.Deserialize<MediaSourceInfo>(JsonSerializer.SerializeToUtf8Bytes(source)) ?? source;
+
+    internal static bool IsJellyfinAndroidMobileClient(HttpRequest? request)
+    {
+        if (request?.Headers == null)
+        {
+            return false;
+        }
+
+        foreach (var headerName in new[] { "Authorization", "X-Emby-Authorization" })
+        {
+            if (request.Headers.TryGetValue(headerName, out var values))
+            {
+                var header = values.ToString();
+                if (header.Contains("Client=\"Jellyfin Android\"", StringComparison.OrdinalIgnoreCase) ||
+                    header.Contains("Client=\"Jellyfin%20Android\"", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (request.Headers.TryGetValue("User-Agent", out var userAgentValues))
+        {
+            var userAgent = userAgentValues.ToString();
+            if (userAgent.StartsWith("Jellyfin-Android/", StringComparison.OrdinalIgnoreCase) ||
+                (userAgent.Contains("Jellyfin Android", StringComparison.OrdinalIgnoreCase) &&
+                 !userAgent.Contains("Android TV", StringComparison.OrdinalIgnoreCase) &&
+                 !userAgent.Contains("AndroidTV", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsDefaultMediaSourceSelection(string? selected, Guid itemId, Guid originalItemId)
