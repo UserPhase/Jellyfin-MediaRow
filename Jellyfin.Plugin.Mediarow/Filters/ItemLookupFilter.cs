@@ -388,7 +388,15 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                 }
 
                 // Not a dynamic item, let Jellyfin handle it
-                await next().ConfigureAwait(false);
+                var nativeExecuted = await next().ConfigureAwait(false);
+                if (libraryItem is Person &&
+                    _personFilmographyService != null &&
+                    nativeExecuted.Exception is null &&
+                    nativeExecuted.Result is ObjectResult { Value: BaseItemDto nativePersonDto })
+                {
+                    _personFilmographyService.EnsureFilmographySectionCounts(nativePersonDto, session.Rules);
+                }
+
                 if (playbackConfig?.StreamProvider == StreamProvider.AIOStreams && libraryItem is Series persistedSeries)
                 {
                     var seriesPlayId = PlaybackTrace.ForRequest(context.HttpContext, itemId);
@@ -487,6 +495,10 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         // Enrichment above only adds shared metadata to the cache entry. Everything below is request- or
         // user-specific, so it goes on a private copy and the shared instance is never mutated.
         cachedItem = VirtualItemProjection.WithoutUserData(cachedItem);
+        if (cachedItem.Type == BaseItemKind.Person && _personFilmographyService != null)
+        {
+            _personFilmographyService.EnsureFilmographySectionCounts(cachedItem, session.Rules);
+        }
         if (selectedSources != null)
         {
             cachedItem.MediaSources = selectedSources;

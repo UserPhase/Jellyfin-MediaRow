@@ -1,6 +1,6 @@
 name: "Jellyfin Mediarow"
 guid: "68cff731-4588-4ab3-aa0d-9ca73648679a"
-version: "2.7.0"
+version: "2.7.1"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 owner: "UserPhase"
@@ -14,6 +14,9 @@ category: "Metadata"
 artifacts:
   - "Jellyfin.Plugin.Mediarow.dll"
 changelog: |-
+  ## 2.7.1
+  - Ensure native and virtual Person DTOs advertise MovieCount and SeriesCount when TMDB filmographies are configured and permitted (with zero extra HTTP calls), fixing missing Movies or Shows shelves in Jellyfin Web when an actor is only linked to one media type locally
+
   ## 2.7.0
   - Add first-click movie cast, director, writer, and producer credits with cached headshots and deterministic namespace-separated virtual Person IDs (preferring existing native Jellyfin Person entities and adding zero extra blocking HTTP requests on GetItem/PlaybackInfo)
   - Emit initial movie NFO actor/director/writer entries without locking metadata, and overlay cached cast in memory on first-open persisted movies

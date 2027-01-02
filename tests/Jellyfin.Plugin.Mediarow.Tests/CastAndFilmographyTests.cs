@@ -282,17 +282,32 @@ public sealed class CastAndFilmographyTests
         Assert.Equal(["Los Angeles, California, USA"], personDto.ProductionLocations);
         Assert.Equal("nm0000138", personDto.ProviderIds?["Imdb"]);
         Assert.Equal("dynamic", personDto.ImageTags?[ImageType.Primary]);
+        Assert.Equal(1, personDto.MovieCount);
+        Assert.Equal(1, personDto.SeriesCount);
         Assert.Equal(1, personDetailCalls);
 
-        // 4. Native Person passes straight through to Jellyfin.
+        // 4. Native Person passes through to Jellyfin and ensures both MovieCount & SeriesCount >= 1 when TMDB is configured
+        //    (e.g., show-only actor with MovieCount=0 locally still gets Jellyfin Web's Movies shelf, with zero extra HTTP calls).
         var nativeCtx = f.FilterContext("UserLibrary", "GetItem", new() { ["itemId"] = nativePerson.Id });
         bool nativeNextCalled = false;
+        var nativeDto = new BaseItemDto { Id = nativePerson.Id, Name = "Native Actor", Type = BaseItemKind.Person, MovieCount = 0, SeriesCount = 3 };
         await lookupFilter.OnActionExecutionAsync(nativeCtx, () =>
         {
             nativeNextCalled = true;
-            return Task.FromResult(new ActionExecutedContext(nativeCtx, [], new object()));
+            return Task.FromResult(new ActionExecutedContext(nativeCtx, [], new object()) { Result = new OkObjectResult(nativeDto) });
         });
         Assert.True(nativeNextCalled);
+        Assert.Equal(1, nativeDto.MovieCount); // Promoted from 0 -> 1 so Movies shelf is queried
+        Assert.Equal(3, nativeDto.SeriesCount); // Existing local count > 1 preserved
+        Assert.Equal(1, personDetailCalls); // Zero extra TMDB HTTP calls on native Person GetItem
+
+        // 4b. Restricted user with no virtual movie/series access does NOT get MovieCount/SeriesCount promoted.
+        var restrictedNativeDto = new BaseItemDto { Id = nativePerson.Id, Name = "Native Actor", Type = BaseItemKind.Person, MovieCount = 0, SeriesCount = 0 };
+        var restrictedNativeCtx = f.FilterContext("UserLibrary", "GetItem", new() { ["itemId"] = nativePerson.Id }, user: f.NoVirtualUser);
+        await lookupFilter.OnActionExecutionAsync(restrictedNativeCtx, () =>
+            Task.FromResult(new ActionExecutedContext(restrictedNativeCtx, [], new object()) { Result = new OkObjectResult(restrictedNativeDto) }));
+        Assert.Equal(0, restrictedNativeDto.MovieCount);
+        Assert.Equal(0, restrictedNativeDto.SeriesCount);
 
         // 5. ImageFilter serves virtual person headshot with security headers, blocks restricted users, and passes native IDs through.
         int imageFetchCalls = 0;

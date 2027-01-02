@@ -109,6 +109,33 @@ public sealed class PersonFilmographyService
     /// <summary>Clock hook for deterministic ordering tests.</summary>
     internal Func<DateTime> UtcNowProvider { get; init; } = static () => DateTime.UtcNow;
 
+    /// <summary>True when TMDB is configured and virtual filmographies can be queried.</summary>
+    public bool IsConfigured => _tmdbClient.IsConfigured;
+
+    /// <summary>
+    /// Ensures Jellyfin clients (such as Jellyfin Web's <c>itemsByName.js</c>, which gates the Movies and Shows
+    /// shelves on truthy <c>MovieCount</c>/<c>SeriesCount</c>) query both filmography shelves whenever TMDB
+    /// filmographies are active and the user is permitted to browse them. Clients hide shelves that return empty.
+    /// Adds zero extra HTTP requests to <c>GetItem</c>.
+    /// </summary>
+    public void EnsureFilmographySectionCounts(BaseItemDto personDto, ParentalRuleSet rules)
+    {
+        if (!IsConfigured || personDto.Type != BaseItemKind.Person)
+        {
+            return;
+        }
+
+        if (rules.CanBrowseVirtualMovies && personDto.MovieCount is null or <= 0)
+        {
+            personDto.MovieCount = 1;
+        }
+
+        if ((rules.CanBrowseVirtualSeries || rules.CanBrowseVirtualAnime) && personDto.SeriesCount is null or <= 0)
+        {
+            personDto.SeriesCount = 1;
+        }
+    }
+
     public PersonFilmographyService(
         ITmdbClient tmdbClient,
         DynamicItemCache itemCache,
