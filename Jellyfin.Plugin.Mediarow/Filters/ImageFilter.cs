@@ -1,4 +1,5 @@
 using Jellyfin.Plugin.Mediarow.Services;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
@@ -17,17 +18,20 @@ public class ImageFilter : IAsyncActionFilter, IOrderedFilter
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<ImageFilter> _logger;
     private readonly UserPermissionGuard? _guard;
+    private readonly ILibraryManager? _libraryManager;
 
     public ImageFilter(
         DynamicItemCache itemCache,
         IHttpClientFactory httpClientFactory,
         ILogger<ImageFilter> logger,
-        UserPermissionGuard? guard = null)
+        UserPermissionGuard? guard = null,
+        ILibraryManager? libraryManager = null)
     {
         _itemCache = itemCache;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
         _guard = guard;
+        _libraryManager = libraryManager;
     }
 
     // Run before other filters
@@ -52,6 +56,13 @@ public class ImageFilter : IAsyncActionFilter, IOrderedFilter
 
         // Try to get the item ID from the action arguments
         if (!context.ActionArguments.TryGetValue("itemId", out var itemIdObj) || itemIdObj is not Guid itemId)
+        {
+            await next();
+            return;
+        }
+
+        // Always let Jellyfin serve native library/person entities directly.
+        if (_libraryManager?.GetItemById(itemId) != null)
         {
             await next();
             return;

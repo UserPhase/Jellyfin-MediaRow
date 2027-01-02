@@ -59,6 +59,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<DynamicItemCache>();
         services.AddSingleton<UserPermissionGuard>();
         services.AddSingleton<SearchResultFactory>();
+        services.AddSingleton<PersonFilmographyService>();
         services.AddSingleton<MediarowService>();
         services.AddSingleton<VirtualCatalogService>();
         services.AddSingleton<CatalogDiscoveryService>();
@@ -112,6 +113,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<SeasonEpisodeFilter>();
         services.AddSingleton<SubtitleFilter>();
         services.AddSingleton<VirtualPlaybackProgressFilter>();
+        services.AddSingleton<PersonFilmographyFilter>();
         services.AddSingleton<HomeRowVisibilityFilter>();
         services.AddSingleton<TemporaryItemActivityFilter>();
 
@@ -129,6 +131,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
             options.Filters.AddService<SkipSegmentFilter>(order: 1);            // Online intro/credits markers
             options.Filters.AddService<SubtitleFilter>(order: 0);               // Handle subtitles for dynamic items
             options.Filters.AddService<VirtualPlaybackProgressFilter>(order: 1);
+            options.Filters.AddService<PersonFilmographyFilter>(order: 1);
             options.Filters.AddService<SearchActionFilter>(order: 1);
             options.Filters.AddService<HomeRowVisibilityFilter>(order: 2);
         });

@@ -25,6 +25,30 @@ public interface ITmdbClient
     Task<List<TmdbEpisode>?> GetSeasonEpisodesAsync(int seriesId, int seasonNumber, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Get detailed person information by TMDB person ID.
+    /// </summary>
+    Task<TmdbPersonDetails?> GetPersonDetailsAsync(int personId, CancellationToken cancellationToken = default)
+        => Task.FromResult<TmdbPersonDetails?>(null);
+
+    /// <summary>
+    /// Get combined movie and TV show credits for a TMDB person ID.
+    /// </summary>
+    Task<TmdbPersonCombinedCredits?> GetPersonCombinedCreditsAsync(int personId, CancellationToken cancellationToken = default)
+        => Task.FromResult<TmdbPersonCombinedCredits?>(null);
+
+    /// <summary>
+    /// Search TMDB for a person by name (best-match fallback when a person has no TMDB ID yet).
+    /// </summary>
+    Task<TmdbPersonSearchResult?> SearchPersonByNameAsync(string name, CancellationToken cancellationToken = default)
+        => Task.FromResult<TmdbPersonSearchResult?>(null);
+
+    /// <summary>
+    /// Get external IDs (IMDb, TVDB) for a TMDB TV series ID.
+    /// </summary>
+    Task<TmdbExternalIds?> GetSeriesExternalIdsAsync(int seriesId, CancellationToken cancellationToken = default)
+        => Task.FromResult<TmdbExternalIds?>(null);
+
+    /// <summary>
     /// Get the base URL for images.
     /// </summary>
     Task<string> GetImageBaseUrlAsync(CancellationToken cancellationToken = default);

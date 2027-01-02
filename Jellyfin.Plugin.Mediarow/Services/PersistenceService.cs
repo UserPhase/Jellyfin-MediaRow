@@ -898,6 +898,41 @@ public class PersistenceService
         if (item.ParentIndexNumber.HasValue) root.Add(new XElement("season", item.ParentIndexNumber.Value));
         if (item.IndexNumber.HasValue) root.Add(new XElement("episode", item.IndexNumber.Value));
         foreach (var genre in item.Genres ?? []) root.Add(new XElement("genre", genre));
+        if (elementName == "movie" && item.People is { Length: > 0 })
+        {
+            foreach (var person in item.People)
+            {
+                if (string.IsNullOrWhiteSpace(person.Name))
+                {
+                    continue;
+                }
+
+                switch (person.Type)
+                {
+                    case PersonKind.Actor:
+                        var actorElement = new XElement("actor", new XElement("name", person.Name));
+                        if (!string.IsNullOrWhiteSpace(person.Role))
+                        {
+                            actorElement.Add(new XElement("role", person.Role));
+                        }
+
+                        var thumb = person.Id != Guid.Empty ? _itemCache.GetImageUrl(person.Id) : null;
+                        if (!string.IsNullOrWhiteSpace(thumb))
+                        {
+                            actorElement.Add(new XElement("thumb", thumb));
+                        }
+
+                        root.Add(actorElement);
+                        break;
+                    case PersonKind.Director:
+                        root.Add(new XElement("director", person.Name));
+                        break;
+                    case PersonKind.Writer:
+                        root.Add(new XElement("credits", person.Name));
+                        break;
+                }
+            }
+        }
         var poster = _itemCache.GetImageUrl(item.Id);
         if (!string.IsNullOrWhiteSpace(poster)) root.Add(new XElement("thumb", poster));
         // Catalog NFOs already carry the title, plot, dates and artwork. Locking them stops the first library scan

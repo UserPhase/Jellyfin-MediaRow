@@ -277,6 +277,25 @@ public sealed class UserPermissionGuard
         Func<string, ParentalRatingScore?> scoreRating,
         bool? isAnimeOverride)
     {
+        if (item.Type == BaseItemKind.Person)
+        {
+            if (!(rules.CanBrowseVirtualMovies || rules.CanBrowseVirtualSeries || rules.CanBrowseVirtualAnime))
+            {
+                return false;
+            }
+
+            if (rules.BlockedTags.Count > 0)
+            {
+                HashSet<string> personTags = CleanTags(item.Tags ?? Array.Empty<string>());
+                if (rules.BlockedTags.Overlaps(personTags))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         bool isMovie = item.Type is BaseItemKind.Movie;
         bool isAnime = !isMovie && (isAnimeOverride ?? MediarowService.IsAnime(item));
         bool allowedCategory = isMovie

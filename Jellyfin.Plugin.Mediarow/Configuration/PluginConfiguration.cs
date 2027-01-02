@@ -300,6 +300,13 @@ public class PluginConfiguration : BasePluginConfiguration
     public string DirectAnimeUrlTemplate { get; set; } = string.Empty;
 
     /// <summary>
+    /// Gets or sets whether actor/crew virtual filmographies include all TMDB combined credits
+    /// (including shorts, talk/news shows, archive/self appearances, and single-episode TV guest spots).
+    /// When false (default), low-signal noise is filtered unless no stronger credits exist.
+    /// </summary>
+    public bool IncludeAllFilmographyCredits { get; set; } = false;
+
+    /// <summary>
     /// Gets or sets whether to generate stream URLs for unreleased content.
     /// When disabled (default), skips unreleased movies/episodes to prevent playback errors.
     /// When enabled, generates stream URLs regardless of release date.

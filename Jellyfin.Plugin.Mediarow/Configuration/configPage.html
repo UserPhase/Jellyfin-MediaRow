@@ -291,9 +291,15 @@
                         <label class="inputLabel inputLabelUnfocused" for="txtTmdbApiKey">TMDB API Key:</label>
                         <input type="password" id="txtTmdbApiKey" class="emby-input" />
                         <div class="fieldDescription">
-                          API key for TMDB (used for movies). Get one at
+                          API key for TMDB (used for movies and actor/crew filmographies). Get one at
                           <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org</a>
                           .
+                        </div>
+                      </div>
+                      <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label> <input is="emby-checkbox" type="checkbox" id="chkIncludeAllFilmographyCredits" /> <span>Include all actor/crew filmography credits</span> </label>
+                        <div class="fieldDescription">
+                          By default, virtual person filmographies hide shorts, talk/news shows, archive/self/uncredited appearances, and single-episode TV guest spots (keeping local library titles and falling back automatically if no stronger credits exist). Enable to include the full TMDB combined credits set.
                         </div>
                       </div>
                       <p class="fieldDescription" style="margin-bottom: 1em;"> Select which API to use for each content type. These settings apply when <strong>Catalog Provider</strong> is set to <em>Direct</em>, or for metadata enrichment when using <em>Stremio Addon</em>. </p>
@@ -1167,6 +1173,7 @@
         const chkEnabled = document.querySelector('#chkEnabled');
         const txtTvdbApiKey = document.querySelector('#txtTvdbApiKey');
         const txtTmdbApiKey = document.querySelector('#txtTmdbApiKey');
+        const chkIncludeAllFilmographyCredits = document.querySelector('#chkIncludeAllFilmographyCredits');
         const txtStremioCatalogUrl = document.querySelector('#txtStremioCatalogUrl');
         const txtEmbedarrUrl = document.querySelector('#txtEmbedarrUrl');
         const txtEmbedarrApiKey = document.querySelector('#txtEmbedarrApiKey');
@@ -1817,6 +1824,7 @@
             // Checkboxes
             chkEnabled.checked = config.Enabled ?? true;
             chkCreateMediaOnView.checked = config.CreateMediaOnView ?? false;
+            chkIncludeAllFilmographyCredits.checked = config.IncludeAllFilmographyCredits ?? false;
 
             // Text inputs
             txtTvdbApiKey.value = config.TvdbApiKey || '';
@@ -1946,6 +1954,7 @@
             // Checkboxes
             config.Enabled = chkEnabled.checked;
             config.CreateMediaOnView = chkCreateMediaOnView.checked;
+            config.IncludeAllFilmographyCredits = chkIncludeAllFilmographyCredits.checked;
 
             // Text inputs
             config.TvdbApiKey = txtTvdbApiKey.value.trim();

@@ -177,6 +177,11 @@ public class CatalogItemDetails : CatalogItem
 public class CatalogCastMember
 {
     /// <summary>
+    /// Optional TMDB person ID when available from metadata.
+    /// </summary>
+    public int? TmdbId { get; set; }
+
+    /// <summary>
     /// Actor's name.
     /// </summary>
     public string Name { get; set; } = string.Empty;

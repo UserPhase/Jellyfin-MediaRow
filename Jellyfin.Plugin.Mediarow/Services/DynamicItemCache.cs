@@ -28,6 +28,7 @@ public class DynamicItemCache
     private const string AIOStreamsPrefix = "aiostreams_stream:";
     private const string LogoPrefix = "dynamic_logo:";
     private const string CatalogSourcePrefix = "catalog_source:";
+    private const string TitlePeoplePrefix = "dynamic_title_people:";
 
     public DynamicItemCache(IMemoryCache cache, ILogger<DynamicItemCache> logger)
     {
@@ -153,6 +154,52 @@ public class DynamicItemCache
     {
         var key = $"{CatalogSourcePrefix}{itemId}";
         return _cache.TryGetValue<CatalogSource>(key, out var source) ? source : null;
+    }
+
+    /// <summary>
+    /// Cache already-fetched cast/crew for a movie or series keyed by provider IDs so first-open
+    /// persisted details can display cast immediately without extra HTTP calls or DB writes.
+    /// </summary>
+    public void StoreTitlePeople(IReadOnlyDictionary<string, string>? providerIds, BaseItemPerson[]? people)
+    {
+        if (providerIds == null || people == null || people.Length == 0)
+        {
+            return;
+        }
+
+        foreach (var provider in new[] { "Imdb", "Tmdb" })
+        {
+            if (providerIds.TryGetValue(provider, out var value) && !string.IsNullOrWhiteSpace(value))
+            {
+                var key = $"{TitlePeoplePrefix}{provider.ToLowerInvariant()}:{value.Trim().ToLowerInvariant()}";
+                _cache.Set(key, people, _cacheDuration);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Retrieve cached cast/crew for a title by its provider IDs (IMDb or TMDB).
+    /// </summary>
+    public BaseItemPerson[]? GetTitlePeople(IReadOnlyDictionary<string, string>? providerIds)
+    {
+        if (providerIds == null)
+        {
+            return null;
+        }
+
+        foreach (var provider in new[] { "Imdb", "Tmdb" })
+        {
+            if (providerIds.TryGetValue(provider, out var value) && !string.IsNullOrWhiteSpace(value))
+            {
+                var key = $"{TitlePeoplePrefix}{provider.ToLowerInvariant()}:{value.Trim().ToLowerInvariant()}";
+                if (_cache.TryGetValue<BaseItemPerson[]>(key, out var people) && people is { Length: > 0 })
+                {
+                    return people;
+                }
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

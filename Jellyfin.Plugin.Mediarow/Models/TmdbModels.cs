@@ -419,3 +419,155 @@ public class TmdbImageInfo
     [JsonPropertyName("width")]
     public int Width { get; set; }
 }
+
+// ==================== Person & Combined Credits ====================
+
+public class TmdbPersonDetails
+{
+    [JsonPropertyName("id")]
+    public int Id { get; set; }
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("biography")]
+    public string? Biography { get; set; }
+
+    [JsonPropertyName("birthday")]
+    public string? Birthday { get; set; }
+
+    [JsonPropertyName("deathday")]
+    public string? Deathday { get; set; }
+
+    [JsonPropertyName("place_of_birth")]
+    public string? PlaceOfBirth { get; set; }
+
+    [JsonPropertyName("profile_path")]
+    public string? ProfilePath { get; set; }
+
+    [JsonPropertyName("known_for_department")]
+    public string? KnownForDepartment { get; set; }
+
+    [JsonPropertyName("imdb_id")]
+    public string? ImdbId { get; set; }
+
+    [JsonPropertyName("also_known_as")]
+    public List<string> AlsoKnownAs { get; set; } = new();
+}
+
+public class TmdbPersonSearchResponse
+{
+    [JsonPropertyName("results")]
+    public List<TmdbPersonSearchResult> Results { get; set; } = new();
+}
+
+public class TmdbPersonSearchResult
+{
+    [JsonPropertyName("id")]
+    public int Id { get; set; }
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("known_for_department")]
+    public string? KnownForDepartment { get; set; }
+
+    [JsonPropertyName("profile_path")]
+    public string? ProfilePath { get; set; }
+
+    [JsonPropertyName("popularity")]
+    public double Popularity { get; set; }
+}
+
+public class TmdbPersonCombinedCredits
+{
+    [JsonPropertyName("id")]
+    public int Id { get; set; }
+
+    [JsonPropertyName("cast")]
+    public List<TmdbPersonCredit> Cast { get; set; } = new();
+
+    [JsonPropertyName("crew")]
+    public List<TmdbPersonCredit> Crew { get; set; } = new();
+}
+
+public class TmdbPersonCredit
+{
+    [JsonPropertyName("id")]
+    public int Id { get; set; }
+
+    [JsonPropertyName("media_type")]
+    public string MediaType { get; set; } = string.Empty;
+
+    [JsonPropertyName("title")]
+    public string? Title { get; set; }
+
+    [JsonPropertyName("original_title")]
+    public string? OriginalTitle { get; set; }
+
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("original_name")]
+    public string? OriginalName { get; set; }
+
+    [JsonPropertyName("overview")]
+    public string? Overview { get; set; }
+
+    [JsonPropertyName("poster_path")]
+    public string? PosterPath { get; set; }
+
+    [JsonPropertyName("backdrop_path")]
+    public string? BackdropPath { get; set; }
+
+    [JsonPropertyName("release_date")]
+    public string? ReleaseDate { get; set; }
+
+    [JsonPropertyName("first_air_date")]
+    public string? FirstAirDate { get; set; }
+
+    [JsonPropertyName("vote_average")]
+    public double VoteAverage { get; set; }
+
+    [JsonPropertyName("vote_count")]
+    public int VoteCount { get; set; }
+
+    [JsonPropertyName("popularity")]
+    public double Popularity { get; set; }
+
+    [JsonPropertyName("genre_ids")]
+    public List<int> GenreIds { get; set; } = new();
+
+    [JsonPropertyName("character")]
+    public string? Character { get; set; }
+
+    [JsonPropertyName("job")]
+    public string? Job { get; set; }
+
+    [JsonPropertyName("department")]
+    public string? Department { get; set; }
+
+    [JsonPropertyName("adult")]
+    public bool Adult { get; set; }
+
+    [JsonPropertyName("video")]
+    public bool Video { get; set; }
+
+    [JsonPropertyName("order")]
+    public int? Order { get; set; }
+
+    [JsonPropertyName("episode_count")]
+    public int? EpisodeCount { get; set; }
+
+    [JsonPropertyName("original_language")]
+    public string? OriginalLanguage { get; set; }
+}
+
+public class TmdbExternalIds
+{
+    [JsonPropertyName("imdb_id")]
+    public string? ImdbId { get; set; }
+
+    [JsonPropertyName("tvdb_id")]
+    public int? TvdbId { get; set; }
+}

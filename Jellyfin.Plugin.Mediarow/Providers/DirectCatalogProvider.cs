@@ -220,6 +220,7 @@ public class DirectCatalogProvider : ICatalogProvider
                 .Take(20)
                 .Select(c => new CatalogCastMember
                 {
+                    TmdbId = c.Id > 0 ? c.Id : null,
                     Name = c.Name,
                     Character = c.Character,
                     ImageUrl = !string.IsNullOrEmpty(c.ProfilePath)

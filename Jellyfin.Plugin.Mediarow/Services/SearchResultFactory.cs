@@ -6,6 +6,7 @@ using Jellyfin.Plugin.Mediarow.Configuration;
 using Jellyfin.Plugin.Mediarow.Models;
 using Jellyfin.Plugin.Mediarow.Providers;
 using MediaBrowser.Controller;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
@@ -367,53 +368,61 @@ public class SearchResultFactory
             }).ToArray();
         }
 
-        // Cast and Crew
+        // Cast and Crew (reuse already-fetched credits; prefer native Jellyfin Person entities when present)
         if (details.Credits != null)
         {
-            var people = new List<BaseItemPerson>();
+            var inputs = new List<PersonCreditInput>();
 
             // Add cast (actors)
             foreach (var cast in details.Credits.Cast.Take(20))
             {
-                people.Add(new BaseItemPerson
-                {
-                    Name = cast.Name,
-                    Role = cast.Character,
-                    Type = PersonKind.Actor
-                });
+                if (string.IsNullOrWhiteSpace(cast.Name)) continue;
+                inputs.Add(new PersonCreditInput(
+                    cast.Id > 0 ? cast.Id : null,
+                    cast.Name,
+                    cast.Character,
+                    PersonKind.Actor,
+                    !string.IsNullOrEmpty(cast.ProfilePath) ? $"{imageBaseUrl}w185{cast.ProfilePath}" : null));
             }
 
             // Add directors
             foreach (var crew in details.Credits.Crew.Where(c => c.Job == "Director"))
             {
-                people.Add(new BaseItemPerson
-                {
-                    Name = crew.Name,
-                    Type = PersonKind.Director
-                });
+                if (string.IsNullOrWhiteSpace(crew.Name)) continue;
+                inputs.Add(new PersonCreditInput(
+                    crew.Id > 0 ? crew.Id : null,
+                    crew.Name,
+                    null,
+                    PersonKind.Director,
+                    !string.IsNullOrEmpty(crew.ProfilePath) ? $"{imageBaseUrl}w185{crew.ProfilePath}" : null));
             }
 
             // Add writers
             foreach (var crew in details.Credits.Crew.Where(c => c.Job == "Writer" || c.Job == "Screenplay"))
             {
-                people.Add(new BaseItemPerson
-                {
-                    Name = crew.Name,
-                    Type = PersonKind.Writer
-                });
+                if (string.IsNullOrWhiteSpace(crew.Name)) continue;
+                inputs.Add(new PersonCreditInput(
+                    crew.Id > 0 ? crew.Id : null,
+                    crew.Name,
+                    null,
+                    PersonKind.Writer,
+                    !string.IsNullOrEmpty(crew.ProfilePath) ? $"{imageBaseUrl}w185{crew.ProfilePath}" : null));
             }
 
             // Add producers (limit to 5)
             foreach (var crew in details.Credits.Crew.Where(c => c.Job == "Producer").Take(5))
             {
-                people.Add(new BaseItemPerson
-                {
-                    Name = crew.Name,
-                    Type = PersonKind.Producer
-                });
+                if (string.IsNullOrWhiteSpace(crew.Name)) continue;
+                inputs.Add(new PersonCreditInput(
+                    crew.Id > 0 ? crew.Id : null,
+                    crew.Name,
+                    null,
+                    PersonKind.Producer,
+                    !string.IsNullOrEmpty(crew.ProfilePath) ? $"{imageBaseUrl}w185{crew.ProfilePath}" : null));
             }
 
-            dto.People = people.ToArray();
+            dto.People = ResolvePeople(inputs);
+            _itemCache.StoreTitlePeople(dto.ProviderIds, dto.People);
         }
 
         // Status
@@ -491,6 +500,31 @@ public class SearchResultFactory
     {
         // Check if this is a Stremio-sourced item
         var catalogSource = _itemCache.GetCatalogSource(dto.Id);
+
+        // TMDB-only TV credits (e.g. from a person's combined_credits filmography) need IMDb/TVDB IDs
+        // resolved on demand when clicked so downstream Stremio/TVDB/AIOStreams persistence works cleanly.
+        if (dto.ProviderIds?.ContainsKey("Imdb") != true &&
+            dto.ProviderIds?.ContainsKey("Tvdb") != true &&
+            dto.ProviderIds?.TryGetValue("Tmdb", out var tmdbSeriesStr) == true &&
+            int.TryParse(tmdbSeriesStr, out var tmdbSeriesId) &&
+            tmdbSeriesId > 0 &&
+            _tmdbClient?.IsConfigured == true)
+        {
+            var extIds = await _tmdbClient.GetSeriesExternalIdsAsync(tmdbSeriesId, cancellationToken).ConfigureAwait(false);
+            if (extIds != null)
+            {
+                dto.ProviderIds ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrWhiteSpace(extIds.ImdbId))
+                {
+                    dto.ProviderIds["Imdb"] = extIds.ImdbId.Trim();
+                }
+
+                if (extIds.TvdbId is > 0)
+                {
+                    dto.ProviderIds["Tvdb"] = extIds.TvdbId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                }
+            }
+        }
 
         // Route to Stremio if:
         // 1. Catalog source is explicitly Stremio, OR
@@ -873,43 +907,42 @@ public class SearchResultFactory
             dto.ImageTags[ImageType.Logo] = "dynamic";
         }
 
-        // Cast
-        if (details.Cast?.Count > 0)
+        // Cast and Crew
+        if (details.Cast?.Count > 0 || details.Directors?.Count > 0 || details.Writers?.Count > 0)
         {
-            var people = details.Cast.Select(c => new BaseItemPerson
+            var inputs = new List<PersonCreditInput>();
+            if (details.Cast != null)
             {
-                Name = c.Name,
-                Role = c.Character,
-                Type = PersonKind.Actor
-            }).ToList();
+                foreach (var c in details.Cast)
+                {
+                    if (string.IsNullOrWhiteSpace(c.Name)) continue;
+                    inputs.Add(new PersonCreditInput(c.TmdbId, c.Name, c.Character, PersonKind.Actor, c.ImageUrl));
+                }
+            }
 
-            // Add directors if available
-            if (details.Directors?.Count > 0)
+            if (details.Directors != null)
             {
                 foreach (var director in details.Directors)
                 {
-                    people.Add(new BaseItemPerson
-                    {
-                        Name = director,
-                        Type = PersonKind.Director
-                    });
+                    if (string.IsNullOrWhiteSpace(director)) continue;
+                    inputs.Add(new PersonCreditInput(null, director, null, PersonKind.Director, null));
                 }
             }
 
-            // Add writers if available
-            if (details.Writers?.Count > 0)
+            if (details.Writers != null)
             {
                 foreach (var writer in details.Writers)
                 {
-                    people.Add(new BaseItemPerson
-                    {
-                        Name = writer,
-                        Type = PersonKind.Writer
-                    });
+                    if (string.IsNullOrWhiteSpace(writer)) continue;
+                    inputs.Add(new PersonCreditInput(null, writer, null, PersonKind.Writer, null));
                 }
             }
 
-            dto.People = people.ToArray();
+            if (inputs.Count > 0)
+            {
+                dto.People = ResolvePeople(inputs);
+                _itemCache.StoreTitlePeople(dto.ProviderIds, dto.People);
+            }
         }
 
         // Status (for series)
@@ -1793,6 +1826,230 @@ public class SearchResultFactory
         return dto.ProviderIds?.ContainsKey(MediarowProviderId) == true;
     }
 
+
+    /// <summary>
+    /// Namespace-separated deterministic GUID for a virtual Person keyed by TMDB person ID.
+    /// Cannot collide with movie/series/season/episode dynamic IDs.
+    /// </summary>
+    public static Guid GeneratePersonGuid(int tmdbPersonId) => GenerateGuid($"person:tmdb:{tmdbPersonId}");
+
+    /// <summary>
+    /// Namespace-separated deterministic GUID for a virtual Person when only the person's name is known.
+    /// </summary>
+    public static Guid GeneratePersonGuidByName(string name) => GenerateGuid($"person:name:{name.Trim().ToLowerInvariant()}");
+
+    /// <summary>
+    /// Namespace-separated deterministic GUID for a virtual TV series discovered via TMDB credits.
+    /// Avoids collisions with TMDB movies that share the same integer ID.
+    /// </summary>
+    public static Guid GenerateTmdbSeriesGuid(int tmdbSeriesId) => GenerateGuid($"tmdb:tv:{tmdbSeriesId}");
+
+    internal readonly record struct PersonCreditInput(
+        int? TmdbId,
+        string Name,
+        string? Role,
+        PersonKind Type,
+        string? HeadshotUrl);
+
+    /// <summary>
+    /// Resolves cast/crew credits into Jellyfin <see cref="BaseItemPerson"/> entries: prefers existing native
+    /// Jellyfin <see cref="BaseItemKind.Person"/> items (by TMDB ID or name) and mints deterministic virtual
+    /// Person IDs (with cached headshot URLs and stub DTOs) only for unpersisted cast/crew.
+    /// </summary>
+    internal BaseItemPerson[] ResolvePeople(IReadOnlyList<PersonCreditInput> inputs)
+    {
+        if (inputs.Count == 0)
+        {
+            return Array.Empty<BaseItemPerson>();
+        }
+
+        var nativeByTmdb = new Dictionary<string, BaseItem>(StringComparer.OrdinalIgnoreCase);
+        var nativeByName = new Dictionary<string, BaseItem>(StringComparer.OrdinalIgnoreCase);
+        if (_libraryManager != null)
+        {
+            try
+            {
+                var tmdbIds = inputs
+                    .Where(i => i.TmdbId is > 0)
+                    .Select(i => i.TmdbId!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+
+                if (tmdbIds.Length > 0)
+                {
+                    var byProvider = _libraryManager.GetItemList(new InternalItemsQuery
+                    {
+                        IncludeItemTypes = [BaseItemKind.Person],
+                        Recursive = true,
+                        HasAnyProviderIds = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+                        {
+                            ["Tmdb"] = tmdbIds
+                        },
+                        EnableTotalRecordCount = false
+                    });
+                    if (byProvider != null)
+                    {
+                        foreach (var native in byProvider)
+                        {
+                            if (native == null || native.Id == Guid.Empty) continue;
+                            if (native.ProviderIds?.TryGetValue("Tmdb", out var nativeTmdb) == true &&
+                                !string.IsNullOrWhiteSpace(nativeTmdb))
+                            {
+                                nativeByTmdb.TryAdd(nativeTmdb.Trim(), native);
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(native.Name))
+                            {
+                                nativeByName.TryAdd(native.Name.Trim(), native);
+                            }
+                        }
+                    }
+                }
+
+                // Match remaining distinct names against existing native Person rows (read-only query; never creates rows).
+                var remainingNames = inputs
+                    .Select(i => i.Name?.Trim())
+                    .Where(n => !string.IsNullOrWhiteSpace(n) && !nativeByName.ContainsKey(n!))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                foreach (var name in remainingNames)
+                {
+                    var byName = _libraryManager.GetItemList(new InternalItemsQuery
+                    {
+                        IncludeItemTypes = [BaseItemKind.Person],
+                        Name = name,
+                        EnableTotalRecordCount = false
+                    });
+                    var match = byName?.FirstOrDefault(item =>
+                        item != null &&
+                        item.Id != Guid.Empty &&
+                        string.Equals(item.Name?.Trim(), name, StringComparison.OrdinalIgnoreCase));
+                    if (match != null)
+                    {
+                        nativeByName.TryAdd(name!, match);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug("[Mediarow] Native Person lookup skipped ({ErrorType})", ex.GetType().Name);
+            }
+        }
+
+        var result = new List<BaseItemPerson>(inputs.Count);
+        foreach (var input in inputs)
+        {
+            var trimmedName = input.Name?.Trim();
+            if (string.IsNullOrEmpty(trimmedName))
+            {
+                continue;
+            }
+
+            string? tmdbKey = input.TmdbId is > 0
+                ? input.TmdbId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : null;
+
+            BaseItem? native = null;
+            if (tmdbKey != null && nativeByTmdb.TryGetValue(tmdbKey, out var tmdbNative))
+            {
+                native = tmdbNative;
+            }
+            else if (nativeByName.TryGetValue(trimmedName, out var nameNative))
+            {
+                native = nameNative;
+            }
+
+            if (native != null)
+            {
+                string? nativeImageTag = null;
+                try
+                {
+                    var imageInfo = native.GetImageInfo(ImageType.Primary, 0);
+                    if (imageInfo != null)
+                    {
+                        nativeImageTag = imageInfo.DateModified.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    }
+                }
+                catch
+                {
+                    // Test stubs without image backing leave PrimaryImageTag null.
+                }
+
+                result.Add(new BaseItemPerson
+                {
+                    Id = native.Id,
+                    Name = trimmedName,
+                    Role = input.Role,
+                    Type = input.Type,
+                    PrimaryImageTag = nativeImageTag
+                });
+                continue;
+            }
+
+            var virtualId = input.TmdbId is > 0
+                ? GeneratePersonGuid(input.TmdbId.Value)
+                : GeneratePersonGuidByName(trimmedName);
+
+            var existingStub = _itemCache.GetItem(virtualId);
+            var validHeadshot = OutboundHttpSecurity.TryValidateUri(input.HeadshotUrl, out var parsedHeadshot)
+                ? parsedHeadshot.AbsoluteUri
+                : null;
+
+            if (existingStub == null)
+            {
+                var providerIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [MediarowProviderId] = input.TmdbId is > 0
+                        ? $"pending:person:tmdb:{input.TmdbId.Value}"
+                        : $"pending:person:name:{trimmedName.ToLowerInvariant()}"
+                };
+                if (tmdbKey != null)
+                {
+                    providerIds["Tmdb"] = tmdbKey;
+                }
+
+                var personDto = new BaseItemDto
+                {
+                    Id = virtualId,
+                    ServerId = _serverApplicationHost?.SystemId,
+                    Name = trimmedName,
+                    Type = BaseItemKind.Person,
+                    ProviderIds = providerIds
+                };
+
+                if (validHeadshot != null)
+                {
+                    personDto.ImageTags = new Dictionary<ImageType, string>
+                    {
+                        [ImageType.Primary] = "dynamic"
+                    };
+                    personDto.PrimaryImageAspectRatio = 0.667;
+                }
+
+                _itemCache.StoreItem(personDto, validHeadshot);
+            }
+            else if (validHeadshot != null && string.IsNullOrEmpty(_itemCache.GetImageUrl(virtualId)))
+            {
+                var updatedStub = VirtualItemProjection.WithoutUserData(existingStub);
+                updatedStub.ImageTags ??= new Dictionary<ImageType, string>();
+                updatedStub.ImageTags[ImageType.Primary] = "dynamic";
+                updatedStub.PrimaryImageAspectRatio ??= 0.667;
+                _itemCache.StoreItem(updatedStub, validHeadshot);
+            }
+
+            var hasImage = validHeadshot != null || !string.IsNullOrEmpty(_itemCache.GetImageUrl(virtualId));
+            result.Add(new BaseItemPerson
+            {
+                Id = virtualId,
+                Name = trimmedName,
+                Role = input.Role,
+                Type = input.Type,
+                PrimaryImageTag = hasImage ? "dynamic" : null
+            });
+        }
+
+        return result.ToArray();
+    }
 
     /// <summary>
     /// Generate a stable GUID from a string key.

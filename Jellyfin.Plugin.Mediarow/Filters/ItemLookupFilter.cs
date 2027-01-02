@@ -40,6 +40,7 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
     private readonly PlaybackItemResolver _playbackResolver;
     private readonly UserPermissionGuard _guard;
     private readonly EpisodeSyncService _episodeSync;
+    private readonly PersonFilmographyService? _personFilmographyService;
 
     // Action names that look up individual items
     // UserLibrary.GetItem = /Users/{userId}/Items/{itemId}
@@ -73,10 +74,12 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
         DynamicAioStreamsMediaSourceProvider nativeAioProvider,
         PlaybackItemResolver playbackResolver,
         UserPermissionGuard guard,
-        EpisodeSyncService episodeSync)
+        EpisodeSyncService episodeSync,
+        PersonFilmographyService? personFilmographyService = null)
     {
         _guard = guard;
         _episodeSync = episodeSync;
+        _personFilmographyService = personFilmographyService;
         _itemCache = itemCache;
         _searchResultFactory = searchResultFactory;
         _mediarowService = mediarowService;
@@ -344,6 +347,14 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                                 dto.MediaSources = null;
                                 _logger.LogDebug("[Mediarow] Stream choices unavailable for {ItemId} ({ErrorType})", itemId, ex.GetType().Name);
                             }
+
+                            // Populate first-open cast/crew from already-fetched metadata cache without extra HTTP calls
+                            // or DB writes while Jellyfin's background NFO/metadata refresh catches up.
+                            if (libraryItem is Movie && (dto.People == null || dto.People.Length == 0) &&
+                                _itemCache.GetTitlePeople(libraryItem.ProviderIds) is { Length: > 0 } cachedPeople)
+                            {
+                                dto.People = cachedPeople;
+                            }
                         }
 
                         var detailsPlayId = PlaybackTrace.ForRequest(context.HttpContext, itemId);
@@ -466,6 +477,10 @@ public class ItemLookupFilter : IAsyncActionFilter, IOrderedFilter
                 {
                     _ = TriggerSeriesUpdateAsync(cachedItem);
                 }
+            }
+            else if (cachedItem.Type == BaseItemKind.Person && _personFilmographyService != null)
+            {
+                cachedItem = await _personFilmographyService.EnrichPersonDtoAsync(cachedItem, context.HttpContext.RequestAborted);
             }
         }
 

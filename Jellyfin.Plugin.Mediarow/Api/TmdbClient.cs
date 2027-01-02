@@ -1,5 +1,9 @@
+using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Jellyfin.Plugin.Mediarow.Models;
+using Jellyfin.Plugin.Mediarow.Services;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
@@ -21,7 +25,92 @@ public class TmdbClient : ITmdbClient
     private const string SearchCachePrefix = "tmdb:search:";
     private const string MovieCachePrefix = "tmdb:movie:";
     private const string SeriesExternalCachePrefix = "tmdb:series_ext:";
+    private const string PersonDetailsCachePrefix = "tmdb:person:";
+    private const string PersonCreditsCachePrefix = "tmdb:person_credits:";
+    private const string PersonSearchCachePrefix = "tmdb:person_search:";
+    private const string SeriesExternalIdsCachePrefix = "tmdb:tv_ext_ids:";
     private const int MaxConcurrentSeasonFetches = 6;
+    internal const int MaxPersonJsonBytes = 2 * 1024 * 1024;
+
+    private readonly ConcurrentDictionary<string, InFlightPersonLookup> _inFlightPersonLookups = new(StringComparer.Ordinal);
+
+    internal TimeSpan PersonRequestTimeout { get; init; } = TimeSpan.FromSeconds(8);
+
+    internal TimeSpan PersonHitCacheTtl { get; init; } = TimeSpan.FromHours(6);
+
+    internal TimeSpan PersonNotFoundCacheTtl { get; init; } = TimeSpan.FromMinutes(15);
+
+    internal TimeSpan PersonTransientNegativeTtl { get; init; } = TimeSpan.FromSeconds(60);
+
+    private sealed record CachedLookup<T>(T? Value);
+
+    private sealed record PersonFetchOutcome(object? Value, bool TransientFailure, bool NotFound);
+
+    private sealed class InFlightPersonLookup
+    {
+        private int _waiters;
+        private readonly Lazy<Task<PersonFetchOutcome>> _task;
+
+        public InFlightPersonLookup(Func<InFlightPersonLookup, Task<PersonFetchOutcome>> start)
+        {
+            Cts = new CancellationTokenSource();
+            _task = new Lazy<Task<PersonFetchOutcome>>(() => start(this), LazyThreadSafetyMode.ExecutionAndPublication);
+        }
+
+        public CancellationTokenSource Cts { get; }
+
+        public Task<PersonFetchOutcome> Task => _task.Value;
+
+        public bool TryAddWaiter()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _waiters);
+                if (current < 0)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _waiters, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        public bool ReleaseWaiter(bool cancelIfLast)
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _waiters);
+                if (current <= 0)
+                {
+                    return false;
+                }
+
+                int next = current - 1;
+                if (cancelIfLast && next == 0)
+                {
+                    if (Interlocked.CompareExchange(ref _waiters, -1, current) == current)
+                    {
+                        try
+                        {
+                            Cts.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+
+                        return true;
+                    }
+                }
+                else if (Interlocked.CompareExchange(ref _waiters, next, current) == current)
+                {
+                    return false;
+                }
+            }
+        }
+    }
 
     public TmdbClient(IHttpClientFactory httpClientFactory, IMemoryCache cache, ILogger<TmdbClient> logger)
     {
@@ -280,6 +369,213 @@ public class TmdbClient : ITmdbClient
         }
 
         return null;
+    }
+
+    public Task<TmdbPersonDetails?> GetPersonDetailsAsync(int personId, CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured || personId <= 0)
+        {
+            return Task.FromResult<TmdbPersonDetails?>(null);
+        }
+
+        var language = GetLanguageCode();
+        var cacheKey = $"{PersonDetailsCachePrefix}{personId}:{language ?? "default"}";
+        var languageParam = !string.IsNullOrEmpty(language) ? $"?language={Uri.EscapeDataString(language)}" : string.Empty;
+        var url = AppendApiKey($"{BaseUrl}/person/{personId}{languageParam}");
+        return CoalescedPersonFetchAsync(
+            cacheKey,
+            url,
+            json => JsonSerializer.Deserialize<TmdbPersonDetails>(json),
+            cancellationToken);
+    }
+
+    public Task<TmdbPersonCombinedCredits?> GetPersonCombinedCreditsAsync(int personId, CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured || personId <= 0)
+        {
+            return Task.FromResult<TmdbPersonCombinedCredits?>(null);
+        }
+
+        var language = GetLanguageCode();
+        var cacheKey = $"{PersonCreditsCachePrefix}{personId}:{language ?? "default"}";
+        var languageParam = !string.IsNullOrEmpty(language) ? $"?language={Uri.EscapeDataString(language)}" : string.Empty;
+        var url = AppendApiKey($"{BaseUrl}/person/{personId}/combined_credits{languageParam}");
+        return CoalescedPersonFetchAsync(
+            cacheKey,
+            url,
+            json => JsonSerializer.Deserialize<TmdbPersonCombinedCredits>(json),
+            cancellationToken);
+    }
+
+    public Task<TmdbPersonSearchResult?> SearchPersonByNameAsync(string name, CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured || string.IsNullOrWhiteSpace(name))
+        {
+            return Task.FromResult<TmdbPersonSearchResult?>(null);
+        }
+
+        var trimmed = name.Trim();
+        var language = GetLanguageCode();
+        var cacheKey = $"{PersonSearchCachePrefix}{trimmed.ToLowerInvariant()}:{language ?? "default"}";
+        var languageParam = !string.IsNullOrEmpty(language) ? $"&language={Uri.EscapeDataString(language)}" : string.Empty;
+        var url = AppendApiKey($"{BaseUrl}/search/person?query={Uri.EscapeDataString(trimmed)}&include_adult=false{languageParam}");
+        return CoalescedPersonFetchAsync(
+            cacheKey,
+            url,
+            json =>
+            {
+                var response = JsonSerializer.Deserialize<TmdbPersonSearchResponse>(json);
+                var results = response?.Results;
+                if (results == null || results.Count == 0)
+                {
+                    return null;
+                }
+
+                // Prefer an exact case-insensitive name match ordered by popularity, then fall back to most popular result.
+                var exact = results
+                    .Where(person => string.Equals(person.Name?.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(person => person.Popularity)
+                    .FirstOrDefault();
+                return exact ?? results.OrderByDescending(person => person.Popularity).FirstOrDefault();
+            },
+            cancellationToken);
+    }
+
+    public Task<TmdbExternalIds?> GetSeriesExternalIdsAsync(int seriesId, CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured || seriesId <= 0)
+        {
+            return Task.FromResult<TmdbExternalIds?>(null);
+        }
+
+        var cacheKey = $"{SeriesExternalIdsCachePrefix}{seriesId}";
+        var url = AppendApiKey($"{BaseUrl}/tv/{seriesId}/external_ids");
+        return CoalescedPersonFetchAsync(
+            cacheKey,
+            url,
+            json => JsonSerializer.Deserialize<TmdbExternalIds>(json),
+            cancellationToken);
+    }
+
+    private async Task<T?> CoalescedPersonFetchAsync<T>(
+        string cacheKey,
+        string url,
+        Func<string, T?> parse,
+        CancellationToken cancellationToken) where T : class
+    {
+        if (_cache.TryGetValue<CachedLookup<T>>(cacheKey, out var cached) && cached != null)
+        {
+            return cached.Value;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        while (true)
+        {
+            InFlightPersonLookup? created = null;
+            var lookup = _inFlightPersonLookups.GetOrAdd(cacheKey, _ =>
+            {
+                created = new InFlightPersonLookup(entry => ExecuteHardenedPersonFetchAsync(cacheKey, url, parse, entry));
+                return created;
+            });
+
+            if (!lookup.TryAddWaiter())
+            {
+                _inFlightPersonLookups.TryRemove(new KeyValuePair<string, InFlightPersonLookup>(cacheKey, lookup));
+                continue;
+            }
+
+            var cancelledByCaller = false;
+            try
+            {
+                var outcome = await lookup.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                return outcome.Value as T;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                cancelledByCaller = true;
+                throw;
+            }
+            finally
+            {
+                lookup.ReleaseWaiter(cancelIfLast: cancelledByCaller);
+            }
+        }
+    }
+
+    private async Task<PersonFetchOutcome> ExecuteHardenedPersonFetchAsync<T>(
+        string cacheKey,
+        string url,
+        Func<string, T?> parse,
+        InFlightPersonLookup entry) where T : class
+    {
+        try
+        {
+            if (_cache.TryGetValue<CachedLookup<T>>(cacheKey, out var cached) && cached != null)
+            {
+                return new PersonFetchOutcome(cached.Value, TransientFailure: false, NotFound: cached.Value == null);
+            }
+
+            if (!OutboundHttpSecurity.TryValidateUri(url, out var initialUri))
+            {
+                _logger.LogWarning("TMDB person lookup blocked by outbound security policy for key {CacheKey}", cacheKey);
+                _cache.Set(cacheKey, new CachedLookup<T>(null), PersonTransientNegativeTtl);
+                return new PersonFetchOutcome(null, TransientFailure: true, NotFound: false);
+            }
+
+            using var client = _httpClientFactory.CreateClient(OutboundHttpSecurity.ProbeClientName);
+            client.Timeout = Timeout.InfiniteTimeSpan;
+
+            var (response, _) = await OutboundHttpSecurity.SendWithValidatedRedirectsAsync(
+                client,
+                initialUri,
+                (uri, _) => new HttpRequestMessage(HttpMethod.Get, uri),
+                PersonRequestTimeout,
+                entry.Cts.Token,
+                skipInitialValidation: true).ConfigureAwait(false);
+
+            using (response)
+            {
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    _cache.Set(cacheKey, new CachedLookup<T>(null), PersonNotFoundCacheTtl);
+                    return new PersonFetchOutcome(null, TransientFailure: false, NotFound: true);
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("TMDB person lookup failed with HTTP {StatusCode}", response.StatusCode);
+                    _cache.Set(cacheKey, new CachedLookup<T>(null), PersonTransientNegativeTtl);
+                    return new PersonFetchOutcome(null, TransientFailure: true, NotFound: false);
+                }
+
+                var json = await OutboundHttpSecurity.ReadBoundedStringAsync(
+                    response.Content,
+                    MaxPersonJsonBytes,
+                    PersonRequestTimeout,
+                    entry.Cts.Token).ConfigureAwait(false);
+                var parsed = parse(json);
+                var ttl = parsed != null ? PersonHitCacheTtl : PersonNotFoundCacheTtl;
+                _cache.Set(cacheKey, new CachedLookup<T>(parsed), ttl);
+                return new PersonFetchOutcome(parsed, TransientFailure: false, NotFound: parsed == null);
+            }
+        }
+        catch (OperationCanceledException) when (entry.Cts.IsCancellationRequested)
+        {
+            // Never poison the cache when all callers cancelled.
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or InvalidOperationException or OperationCanceledException)
+        {
+            _logger.LogWarning("TMDB person lookup transient error ({ErrorType})", ex.GetType().Name);
+            _cache.Set(cacheKey, new CachedLookup<T>(null), PersonTransientNegativeTtl);
+            return new PersonFetchOutcome(null, TransientFailure: true, NotFound: false);
+        }
+        finally
+        {
+            _inFlightPersonLookups.TryRemove(new KeyValuePair<string, InFlightPersonLookup>(cacheKey, entry));
+            entry.Cts.Dispose();
+        }
     }
 
     public async Task<string> GetImageBaseUrlAsync(CancellationToken cancellationToken = default)
